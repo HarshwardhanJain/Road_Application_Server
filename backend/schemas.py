@@ -1,3 +1,4 @@
+# schemas.py
 from pydantic import BaseModel, EmailStr, Field
 
 class RegisterIn(BaseModel):
@@ -5,7 +6,7 @@ class RegisterIn(BaseModel):
     last_name: str = Field(min_length=1, max_length=50)
     mobile: str | None = None
     email: EmailStr
-    password: str = Field(min_length=8)
+    password: str = Field(min_length=8, max_length=72)
 
 class RegisterOut(BaseModel):
     id: str

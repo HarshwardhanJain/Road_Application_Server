@@ -1,3 +1,4 @@
+# models.py
 from sqlalchemy import Column, String, Boolean, DateTime
 from sqlalchemy.sql import func
 from database import Base

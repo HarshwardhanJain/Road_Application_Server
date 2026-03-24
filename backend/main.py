@@ -21,7 +21,7 @@ def get_current_user(creds: HTTPAuthorizationCredentials = Depends(bearer),
         user_id: str = payload.get("sub")
     except JWTError:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
-    user = db.query(User).get(user_id)
+    user = db.get(User, user_id)
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
     return user
@@ -55,4 +55,4 @@ def login(body: LoginIn, db: Session = Depends(get_db)):
 
 @app.get("/users/me", response_model=MeOut)
 def me(current: User = Depends(get_current_user)):
-    return {"id": current.id, "email": current.email, "name": f"{current.first_name} {current.last_name}"}
+    return {"id": current.id, "email": current.email, "name": f"{current.first_name} {current.last_name}", "role": current.role}

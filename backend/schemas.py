@@ -28,3 +28,4 @@ class MeOut(BaseModel):
     id: str
     email: EmailStr
     name: str
+    role: str = "user"

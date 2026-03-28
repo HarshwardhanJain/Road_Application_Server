@@ -28,62 +28,71 @@ class MeOut(BaseModel):
     id: str
     email: EmailStr
     name: str
-    role: str = "user"
+    role: str = "citizen"
+    mobile: str | None = None
+
+class UpdateProfileIn(BaseModel):
+    first_name: str | None = Field(default=None, min_length=1, max_length=50)
+    last_name: str | None = Field(default=None, min_length=1, max_length=50)
+    mobile: str | None = None
 
 
 # ── Complaints ────────────────────────────────────────────────────────────────
-class ComplaintIn(BaseModel):
-    title: str
-    description: str | None = None
-    damageType: str
-    latitude: float | None = None
-    longitude: float | None = None
-    submittedAt: int | None = None   # epoch ms from app; server fills if absent
 
-class ComplaintOut(BaseModel):
+class ComplaintListItem(BaseModel):
+    """Minimal view shown in the submissions list."""
     id: str
     title: str
     description: str | None
-    damageType: str
+    submitted_at: int
+
+class ComplaintDetailOut(BaseModel):
+    """Full detail shown when a complaint is expanded."""
+    id: str
+    title: str
+    description: str | None
+    damage_type: str
     status: str
     latitude: float | None
     longitude: float | None
-    submittedAt: int
-    submittedBy: str
+    submitted_at: int
+    submitted_by: str
+    media_url: str | None
 
 class UpdateComplaintStatusIn(BaseModel):
     status: str
 
 
 # ── Admin ─────────────────────────────────────────────────────────────────────
+
 class AdminComplaintOut(BaseModel):
     id: str
     title: str
     description: str | None
-    damageType: str
+    damage_type: str
     status: str
-    submittedBy: str
-    submittedAt: int
+    submitted_by: str
+    submitted_at: int
     latitude: float | None
     longitude: float | None
-    hasPhoto: bool = False
+    has_photo: bool = False
 
 class AdminUserOut(BaseModel):
     id: str
     name: str
     email: str
     role: str
-    reportCount: int
-    falseReportCount: int
-    warningCount: int
-    isBanned: bool
-    banReason: str | None
-    banUntilMs: int | None = None
+    report_count: int
+    false_report_count: int
+    warning_count: int
+    is_banned: bool
+    ban_reason: str | None
+    ban_until_ms: int | None = None
 
 class BanUserIn(BaseModel):
     reason: str
-    isPermanent: bool = True
-    banUntilMs: int | None = None
+    is_permanent: bool = True
+    ban_until_ms: int | None = None
 
 class WarnUserIn(BaseModel):
     reason: str
@@ -92,5 +101,48 @@ class MessageOut(BaseModel):
     message: str
 
 class ChunkOut(BaseModel):
-    chunkId: str
+    chunk_id: str
     message: str
+
+
+# ── Surveys ───────────────────────────────────────────────────────────────────
+
+class SurveyIn(BaseModel):
+    title: str = Field(min_length=1)
+    description: str | None = None
+    time_of_day: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+
+class SurveyListItem(BaseModel):
+    """Minimal view shown in the surveys list."""
+    id: str
+    title: str
+    description: str | None
+    submitted_at: int
+
+class SurveyDetailOut(BaseModel):
+    """Full detail shown when a survey is expanded."""
+    id: str
+    title: str
+    description: str | None
+    course_id: str | None
+    time_of_day: str | None
+    status: str
+    latitude: float | None
+    longitude: float | None
+    submitted_at: int
+
+
+# ── Account deletion ──────────────────────────────────────────────────────────
+
+class AccountDeletionRequestIn(BaseModel):
+    reason: str | None = None
+
+class AdminDeletionRequestOut(BaseModel):
+    id: str
+    user_id: str
+    user_email: str
+    reason: str | None
+    requested_at: str       # ISO datetime string
+    status: str

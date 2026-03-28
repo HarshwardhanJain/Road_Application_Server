@@ -4,16 +4,19 @@ import time
 import uuid
 import shutil
 from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File, Form
+from fastapi.responses import FileResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from jose import jwt, JWTError
 from sqlalchemy.orm import Session
 from database import Base, engine, get_db
-from models import User, Complaint
+from models import User, Complaint, Survey, AccountDeletionRequest
 from schemas import (
-    RegisterIn, RegisterOut, LoginIn, TokenOut, MeOut,
-    ComplaintOut, UpdateComplaintStatusIn,
+    RegisterIn, RegisterOut, LoginIn, TokenOut, MeOut, UpdateProfileIn,
+    ComplaintListItem, ComplaintDetailOut, UpdateComplaintStatusIn,
     AdminComplaintOut, AdminUserOut, BanUserIn, WarnUserIn, MessageOut,
-    ChunkOut
+    ChunkOut,
+    SurveyIn, SurveyListItem, SurveyDetailOut,
+    AccountDeletionRequestIn, AdminDeletionRequestOut,
 )
 from auth import hash_password, verify_password, create_access_token
 from settings import settings
@@ -21,6 +24,11 @@ from typing import List
 
 app = FastAPI(title="Road Damage API")
 Base.metadata.create_all(bind=engine)
+
+# ── One-time data migration: rename legacy "user" role to "citizen" ────────────
+with next(get_db()) as _db:
+    _db.execute(__import__("sqlalchemy").text("UPDATE users SET role = 'citizen' WHERE role = 'user'"))
+    _db.commit()
 bearer = HTTPBearer()
 
 MEDIA_DIR = "media"
@@ -94,23 +102,48 @@ def login(body: LoginIn, db: Session = Depends(get_db)):
 
 @app.get("/users/me", response_model=MeOut)
 def me(current: User = Depends(get_current_user)):
-    return {"id": current.id, "email": current.email, "name": f"{current.first_name} {current.last_name}", "role": current.role}
+    return {"id": current.id, "email": current.email, "name": f"{current.first_name} {current.last_name}", "role": current.role, "mobile": current.mobile}
+
+@app.patch("/users/me", response_model=MeOut)
+def update_me(body: UpdateProfileIn, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if body.first_name is not None:
+        current.first_name = body.first_name
+    if body.last_name is not None:
+        current.last_name = body.last_name
+    if body.mobile is not None:
+        current.mobile = body.mobile
+    db.commit()
+    db.refresh(current)
+    return {"id": current.id, "email": current.email, "name": f"{current.first_name} {current.last_name}", "role": current.role, "mobile": current.mobile}
+
+
+# ── Media serving ─────────────────────────────────────────────────────────────
+
+@app.get("/media/{filename}")
+def serve_media(filename: str, current: User = Depends(get_current_user)):
+    path = os.path.join(MEDIA_DIR, filename)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "File not found")
+    return FileResponse(path)
 
 
 # ── Complaints ────────────────────────────────────────────────────────────────
 
-@app.post("/complaints", response_model=ComplaintOut, status_code=201)
+@app.post("/complaints", response_model=ComplaintDetailOut, status_code=201)
 def submit_complaint(
     title: str = Form(...),
     description: str = Form(""),
-    damageType: str = Form(...),
+    damage_type: str = Form(...),
     latitude: float = Form(None),
     longitude: float = Form(None),
-    submittedAt: int = Form(None),
+    submitted_at: int = Form(None),
     photo: UploadFile = File(None),
     current: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    if db.query(Complaint).filter(Complaint.title == title).first():
+        raise HTTPException(400, "A complaint with this title already exists. Please use a unique title.")
+
     media_path = None
     if photo and photo.filename:
         dest = os.path.join(MEDIA_DIR, f"{int(time.time()*1000)}_{photo.filename}")
@@ -123,31 +156,60 @@ def submit_complaint(
         user_email=current.email,
         title=title,
         description=description,
-        damage_type=damageType,
+        damage_type=damage_type,
         latitude=latitude,
         longitude=longitude,
         media_path=media_path,
-        submitted_at=submittedAt or int(time.time() * 1000)
+        submitted_at=submitted_at or int(time.time() * 1000)
     )
     db.add(complaint); db.commit(); db.refresh(complaint)
-    return _complaint_out(complaint, current)
+    return _complaint_detail_out(complaint, current.email, db)
 
-@app.get("/complaints", response_model=List[ComplaintOut])
+@app.get("/complaints", response_model=List[ComplaintListItem])
 def list_complaints(current: User = Depends(get_current_user), db: Session = Depends(get_db)):
     complaints = db.query(Complaint).filter(Complaint.user_id == current.id).all()
-    return [_complaint_out(c, current) for c in complaints]
+    return [{"id": c.id, "title": c.title, "description": c.description, "submitted_at": c.submitted_at} for c in complaints]
 
-def _complaint_out(c: Complaint, user: User) -> dict:
+@app.get("/complaints/{complaint_id}", response_model=ComplaintDetailOut)
+def get_complaint(complaint_id: str, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    complaint = db.get(Complaint, complaint_id)
+    if not complaint:
+        raise HTTPException(404, "Complaint not found")
+    if current.role != "admin" and complaint.user_id != current.id:
+        raise HTTPException(403, "Access denied")
+    return _complaint_detail_out(complaint, complaint.user_email, db)
+
+@app.delete("/complaints/{complaint_id}", response_model=MessageOut)
+def delete_complaint(complaint_id: str, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    complaint = db.get(Complaint, complaint_id)
+    if not complaint:
+        raise HTTPException(404, "Complaint not found")
+    if complaint.user_id != current.id:
+        raise HTTPException(403, "You can only delete your own complaints")
+    if complaint.status != "PENDING":
+        raise HTTPException(403, "Only pending complaints can be deleted")
+    # Remove photo file if present
+    if complaint.media_path and os.path.isfile(complaint.media_path):
+        os.remove(complaint.media_path)
+    db.delete(complaint); db.commit()
+    return {"message": "Complaint deleted successfully"}
+
+def _complaint_detail_out(c: Complaint, submitted_by: str, db: Session) -> dict:
+    media_url = None
+    if c.media_path:
+        filename = os.path.basename(c.media_path)
+        media_url = f"/media/{filename}"
     return {
         "id": c.id,
         "title": c.title,
         "description": c.description,
-        "damageType": c.damage_type,
+        "damage_type": c.damage_type,
         "status": c.status,
         "latitude": c.latitude,
         "longitude": c.longitude,
-        "submittedAt": c.submitted_at,
-        "submittedBy": user.email
+        "submitted_at": c.submitted_at,
+        "submitted_by": submitted_by,
+        "media_url": media_url,
     }
 
 
@@ -182,13 +244,13 @@ def _admin_complaint_out(c: Complaint, db: Session) -> dict:
         "id": c.id,
         "title": c.title,
         "description": c.description or "",
-        "damageType": c.damage_type,
+        "damage_type": c.damage_type,
         "status": c.status,
-        "submittedBy": user.email if user else c.user_email,
-        "submittedAt": c.submitted_at,
+        "submitted_by": user.email if user else c.user_email,
+        "submitted_at": c.submitted_at,
         "latitude": c.latitude,
         "longitude": c.longitude,
-        "hasPhoto": c.media_path is not None
+        "has_photo": c.media_path is not None
     }
 
 
@@ -225,10 +287,10 @@ def admin_ban_user(
         raise HTTPException(404, "User not found")
     user.is_banned = True
     user.ban_reason = body.reason
-    if body.isPermanent or body.banUntilMs is None:
+    if body.is_permanent or body.ban_until_ms is None:
         user.ban_until = None   # permanent
     else:
-        user.ban_until = body.banUntilMs
+        user.ban_until = body.ban_until_ms
     db.commit()
     return {"message": f"{user.email} has been banned"}
 
@@ -254,40 +316,206 @@ def _admin_user_out(u: User, db: Session) -> dict:
         "name": f"{u.first_name} {u.last_name}",
         "email": u.email,
         "role": u.role,
-        "reportCount": report_count,
-        "falseReportCount": u.false_report_count or 0,
-        "warningCount": u.warning_count or 0,
-        "isBanned": u.is_banned or False,
-        "banReason": u.ban_reason,
-        "banUntilMs": u.ban_until
+        "report_count": report_count,
+        "false_report_count": u.false_report_count or 0,
+        "warning_count": u.warning_count or 0,
+        "is_banned": u.is_banned or False,
+        "ban_reason": u.ban_reason,
+        "ban_until_ms": u.ban_until
     }
 
 
-# ── Survey chunks ──────────────────────────────────────────────────────────────
+# ── Surveys ───────────────────────────────────────────────────────────────────
 
-@app.post("/surveys/chunks", response_model=ChunkOut, status_code=201)
+@app.post("/surveys", response_model=SurveyListItem, status_code=201)
+def create_survey(
+    body: SurveyIn,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    if db.query(Survey).filter(Survey.title == body.title).first():
+        raise HTTPException(400, "A survey with this title already exists. Please use a unique title.")
+    survey = Survey(
+        user_id=current.id,
+        user_email=current.email,
+        title=body.title,
+        description=body.description,
+        time_of_day=body.time_of_day,
+        latitude=body.latitude,
+        longitude=body.longitude,
+        submitted_at=int(time.time() * 1000),
+    )
+    db.add(survey); db.commit(); db.refresh(survey)
+    return {"id": survey.id, "title": survey.title, "description": survey.description, "submitted_at": survey.submitted_at}
+
+@app.get("/surveys", response_model=List[SurveyListItem])
+def list_surveys(current: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if current.role == "admin":
+        surveys = db.query(Survey).all()
+    else:
+        surveys = db.query(Survey).filter(Survey.user_id == current.id).all()
+    return [{"id": s.id, "title": s.title, "description": s.description, "submitted_at": s.submitted_at} for s in surveys]
+
+@app.get("/surveys/{survey_id}", response_model=SurveyDetailOut)
+def get_survey(survey_id: str, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    survey = db.get(Survey, survey_id)
+    if not survey:
+        raise HTTPException(404, "Survey not found")
+    if current.role != "admin" and survey.user_id != current.id:
+        raise HTTPException(403, "Access denied")
+    return {
+        "id": survey.id,
+        "title": survey.title,
+        "description": survey.description,
+        "course_id": survey.course_id,
+        "time_of_day": survey.time_of_day,
+        "status": survey.status,
+        "latitude": survey.latitude,
+        "longitude": survey.longitude,
+        "submitted_at": survey.submitted_at,
+    }
+
+@app.post("/surveys/{survey_id}/chunks", response_model=ChunkOut, status_code=201)
 async def upload_chunk(
+    survey_id: str,
+    video: UploadFile = File(...),
+    gps: UploadFile = File(None),
+    time_of_day: str = Form(...),
+    recorded_at: int = Form(...),
+    duration_seconds: float = Form(...),
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    survey = db.get(Survey, survey_id)
+    if not survey:
+        raise HTTPException(404, "Survey not found")
+    if survey.user_id != current.id:
+        raise HTTPException(403, "Access denied")
+
+    chunk_id = str(uuid.uuid4())
+    dest_dir = os.path.join(SURVEYS_DIR, current.id, survey_id)
+    os.makedirs(dest_dir, exist_ok=True)
+
+    video_dest = os.path.join(dest_dir, f"{chunk_id}_{video.filename}")
+    with open(video_dest, "wb") as f:
+        shutil.copyfileobj(video.file, f)
+
+    if gps and gps.filename:
+        gps_dest = os.path.join(dest_dir, f"{chunk_id}_gps.json")
+        with open(gps_dest, "wb") as f:
+            shutil.copyfileobj(gps.file, f)
+
+    # Update survey metadata from latest chunk
+    survey.course_id = survey_id
+    survey.time_of_day = time_of_day
+    survey.recorded_at = recorded_at
+    survey.duration_seconds = (survey.duration_seconds or 0) + duration_seconds
+    db.commit()
+
+    return {"chunk_id": chunk_id, "message": "Chunk received"}
+
+# Keep the old /surveys/chunks endpoint working for backward compatibility
+@app.post("/surveys/chunks", response_model=ChunkOut, status_code=201)
+async def upload_chunk_legacy(
     video: UploadFile = File(...),
     gps: UploadFile = File(None),
     course_id: str = Form(...),
     time_of_day: str = Form(...),
     recorded_at: int = Form(...),
     duration_seconds: float = Form(...),
-    current: User = Depends(get_current_user)
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
 ):
     chunk_id = str(uuid.uuid4())
     dest_dir = os.path.join(SURVEYS_DIR, current.id, course_id)
     os.makedirs(dest_dir, exist_ok=True)
 
-    # Save video file
     video_dest = os.path.join(dest_dir, f"{chunk_id}_{video.filename}")
     with open(video_dest, "wb") as f:
         shutil.copyfileobj(video.file, f)
 
-    # Save GPS JSON if provided
     if gps and gps.filename:
         gps_dest = os.path.join(dest_dir, f"{chunk_id}_gps.json")
         with open(gps_dest, "wb") as f:
             shutil.copyfileobj(gps.file, f)
 
-    return {"chunkId": chunk_id, "message": "Chunk received"}
+    return {"chunk_id": chunk_id, "message": "Chunk received"}
+
+
+# ── Account deletion requests ─────────────────────────────────────────────────
+
+@app.post("/account/delete-request", response_model=MessageOut, status_code=201)
+def request_account_deletion(
+    body: AccountDeletionRequestIn,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    existing = db.query(AccountDeletionRequest).filter(
+        AccountDeletionRequest.user_id == current.id,
+        AccountDeletionRequest.status == "PENDING"
+    ).first()
+    if existing:
+        raise HTTPException(400, "You already have a pending account deletion request")
+    req = AccountDeletionRequest(
+        user_id=current.id,
+        user_email=current.email,
+        reason=body.reason,
+    )
+    db.add(req); db.commit()
+    return {"message": "Account deletion request submitted. An admin will review it shortly."}
+
+@app.get("/admin/account-deletion-requests", response_model=List[AdminDeletionRequestOut])
+def admin_list_deletion_requests(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    requests = db.query(AccountDeletionRequest).order_by(AccountDeletionRequest.requested_at.desc()).all()
+    return [_deletion_request_out(r) for r in requests]
+
+@app.patch("/admin/account-deletion-requests/{request_id}/approve", response_model=MessageOut)
+def admin_approve_deletion(
+    request_id: str,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    req = db.get(AccountDeletionRequest, request_id)
+    if not req:
+        raise HTTPException(404, "Request not found")
+    if req.status != "PENDING":
+        raise HTTPException(400, "Request is not pending")
+    user = db.get(User, req.user_id)
+    if user:
+        # Delete user's complaints and their media files
+        user_complaints = db.query(Complaint).filter(Complaint.user_id == req.user_id).all()
+        for c in user_complaints:
+            if c.media_path and os.path.isfile(c.media_path):
+                os.remove(c.media_path)
+            db.delete(c)
+        # Delete user's surveys
+        db.query(Survey).filter(Survey.user_id == req.user_id).delete()
+        db.delete(user)
+    req.status = "APPROVED"
+    db.commit()
+    return {"message": f"Account for {req.user_email} has been deleted"}
+
+@app.patch("/admin/account-deletion-requests/{request_id}/reject", response_model=MessageOut)
+def admin_reject_deletion(
+    request_id: str,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    req = db.get(AccountDeletionRequest, request_id)
+    if not req:
+        raise HTTPException(404, "Request not found")
+    if req.status != "PENDING":
+        raise HTTPException(400, "Request is not pending")
+    req.status = "REJECTED"
+    db.commit()
+    return {"message": "Account deletion request rejected"}
+
+def _deletion_request_out(r: AccountDeletionRequest) -> dict:
+    return {
+        "id": r.id,
+        "user_id": r.user_id,
+        "user_email": r.user_email,
+        "reason": r.reason,
+        "requested_at": r.requested_at.isoformat() if r.requested_at else "",
+        "status": r.status,
+    }

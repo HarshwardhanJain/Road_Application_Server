@@ -104,6 +104,15 @@ class ChunkOut(BaseModel):
     chunk_id: str
     message: str
 
+class AdminSurveyOut(BaseModel):
+    id: str
+    title: str
+    description: str | None
+    submitted_by: str
+    submitted_at: int
+    status: str
+    has_video: bool
+
 
 # ── Surveys ───────────────────────────────────────────────────────────────────
 

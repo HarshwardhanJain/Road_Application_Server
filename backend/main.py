@@ -10,7 +10,7 @@ from models import User, Complaint, Survey, AccountDeletionRequest
 from schemas import (
     RegisterIn, RegisterOut, LoginIn, TokenOut, MeOut, UpdateProfileIn,
     ComplaintListItem, ComplaintDetailOut, UpdateComplaintStatusIn,
-    AdminComplaintOut, AdminUserOut, BanUserIn, WarnUserIn, MessageOut,
+    AdminComplaintOut, AdminUserOut, AdminSurveyOut, BanUserIn, WarnUserIn, MessageOut,
     ChunkOut,
     SurveyIn, SurveyListItem, SurveyDetailOut,
     AccountDeletionRequestIn, AdminDeletionRequestOut,
@@ -60,8 +60,13 @@ def get_current_user(creds: HTTPAuthorizationCredentials = Depends(bearer),
     return user
 
 def require_admin(current: User = Depends(get_current_user)) -> User:
-    if current.role != "admin":
+    if current.role not in ("admin", "super_admin"):
         raise HTTPException(status_code=403, detail="Admin access required")
+    return current
+
+def require_super_admin(current: User = Depends(get_current_user)) -> User:
+    if current.role != "super_admin":
+        raise HTTPException(status_code=403, detail="Super admin access required")
     return current
 
 
@@ -113,6 +118,19 @@ def update_me(body: UpdateProfileIn, current: User = Depends(get_current_user), 
     db.refresh(current)
     return {"id": current.id, "email": current.email, "name": f"{current.first_name} {current.last_name}", "role": current.role, "mobile": current.mobile}
 
+@app.delete("/users/me", response_model=MessageOut)
+def delete_my_account(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """Admin self-deletion: wipes all data and the account immediately."""
+    user_complaints = db.query(Complaint).filter(Complaint.user_id == admin.id).all()
+    for c in user_complaints:
+        if c.media_path:
+            delete_file(COMPLAINT_BUCKET, c.media_path)
+        db.delete(c)
+    db.query(Survey).filter(Survey.user_id == admin.id).delete()
+    db.delete(admin)
+    db.commit()
+    return {"message": "Account deleted successfully"}
+
 
 # ── Complaints ────────────────────────────────────────────────────────────────
 
@@ -160,7 +178,7 @@ def get_complaint(complaint_id: str, current: User = Depends(get_current_user), 
     complaint = db.get(Complaint, complaint_id)
     if not complaint:
         raise HTTPException(404, "Complaint not found")
-    if current.role != "admin" and complaint.user_id != current.id:
+    if current.role not in ("admin", "super_admin") and complaint.user_id != current.id:
         raise HTTPException(403, "Access denied")
     return _complaint_detail_out(complaint, complaint.user_email, db)
 
@@ -273,6 +291,19 @@ def _admin_complaint_out(c: Complaint, db: Session) -> dict:
 
 # ── Admin: Users ──────────────────────────────────────────────────────────────
 
+@app.get("/admin/surveys", response_model=List[AdminSurveyOut])
+def admin_list_surveys(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    surveys = db.query(Survey).all()
+    return [{
+        "id": s.id,
+        "title": s.title,
+        "description": s.description,
+        "submitted_by": s.user_email,
+        "submitted_at": s.submitted_at,
+        "status": s.status,
+        "has_video": s.course_id is not None
+    } for s in surveys]
+
 @app.get("/admin/users", response_model=List[AdminUserOut])
 def admin_list_users(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     users = db.query(User).all()
@@ -326,6 +357,38 @@ def admin_unban_user(
     db.commit()
     return {"message": f"{user.email} has been unbanned"}
 
+@app.patch("/admin/users/{user_id}/make-admin", response_model=MessageOut)
+def admin_make_admin(
+    user_id: str,
+    admin: User = Depends(require_super_admin),
+    db: Session = Depends(get_db)
+):
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(404, "User not found")
+    if user.role != "citizen":
+        raise HTTPException(400, "User is not a citizen")
+    user.role = "admin"
+    db.commit()
+    return {"message": f"{user.email} has been promoted to admin"}
+
+@app.patch("/admin/users/{user_id}/remove-admin", response_model=MessageOut)
+def admin_remove_admin(
+    user_id: str,
+    admin: User = Depends(require_super_admin),
+    db: Session = Depends(get_db)
+):
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(404, "User not found")
+    if user.role not in ("admin", "super_admin"):
+        raise HTTPException(400, "User is not an admin")
+    if user.id == admin.id:
+        raise HTTPException(400, "Cannot remove your own admin role")
+    user.role = "citizen"
+    db.commit()
+    return {"message": f"{user.email} has been demoted to citizen"}
+
 def _admin_user_out(u: User, db: Session) -> dict:
     report_count = db.query(Complaint).filter(Complaint.user_id == u.id).count()
     return {
@@ -367,7 +430,7 @@ def create_survey(
 
 @app.get("/surveys", response_model=List[SurveyListItem])
 def list_surveys(current: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if current.role == "admin":
+    if current.role in ("admin", "super_admin"):
         surveys = db.query(Survey).all()
     else:
         surveys = db.query(Survey).filter(Survey.user_id == current.id).all()
@@ -378,7 +441,7 @@ def get_survey(survey_id: str, current: User = Depends(get_current_user), db: Se
     survey = db.get(Survey, survey_id)
     if not survey:
         raise HTTPException(404, "Survey not found")
-    if current.role != "admin" and survey.user_id != current.id:
+    if current.role not in ("admin", "super_admin") and survey.user_id != current.id:
         raise HTTPException(403, "Access denied")
     return {
         "id": survey.id,
@@ -402,7 +465,7 @@ def get_survey_video_urls(
     survey = db.get(Survey, survey_id)
     if not survey:
         raise HTTPException(404, "Survey not found")
-    if current.role != "admin" and survey.user_id != current.id:
+    if current.role not in ("admin", "super_admin") and survey.user_id != current.id:
         raise HTTPException(403, "Access denied")
     paths = list_survey_files(current.id, survey_id)
     urls = [get_signed_url(SURVEY_BUCKET, p) for p in paths]

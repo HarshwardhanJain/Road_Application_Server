@@ -6,3 +6,6 @@ python-jose[cryptography]==3.5.0
 pydantic==2.11.7
 pydantic-settings==2.11.0
 python-multipart==0.0.9
+psycopg2-binary==2.9.9
+supabase==2.5.0
+python-dotenv==1.0.1

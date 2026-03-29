@@ -1,10 +1,7 @@
 # main.py
-import os
 import time
 import uuid
-import shutil
 from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File, Form
-from fastapi.responses import FileResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from jose import jwt, JWTError
 from sqlalchemy.orm import Session
@@ -20,6 +17,11 @@ from schemas import (
 )
 from auth import hash_password, verify_password, create_access_token
 from settings import settings
+from storage import (
+    upload_complaint_photo, upload_survey_video,
+    get_signed_url, list_survey_files, delete_file,
+    COMPLAINT_BUCKET, SURVEY_BUCKET,
+)
 from typing import List
 
 app = FastAPI(title="Road Damage API")
@@ -30,11 +32,6 @@ with next(get_db()) as _db:
     _db.execute(__import__("sqlalchemy").text("UPDATE users SET role = 'citizen' WHERE role = 'user'"))
     _db.commit()
 bearer = HTTPBearer()
-
-MEDIA_DIR = "media"
-SURVEYS_DIR = "surveys"
-os.makedirs(MEDIA_DIR, exist_ok=True)
-os.makedirs(SURVEYS_DIR, exist_ok=True)
 
 
 # ── Auth helpers ──────────────────────────────────────────────────────────────
@@ -117,20 +114,10 @@ def update_me(body: UpdateProfileIn, current: User = Depends(get_current_user), 
     return {"id": current.id, "email": current.email, "name": f"{current.first_name} {current.last_name}", "role": current.role, "mobile": current.mobile}
 
 
-# ── Media serving ─────────────────────────────────────────────────────────────
-
-@app.get("/media/{filename}")
-def serve_media(filename: str, current: User = Depends(get_current_user)):
-    path = os.path.join(MEDIA_DIR, filename)
-    if not os.path.isfile(path):
-        raise HTTPException(404, "File not found")
-    return FileResponse(path)
-
-
 # ── Complaints ────────────────────────────────────────────────────────────────
 
 @app.post("/complaints", response_model=ComplaintDetailOut, status_code=201)
-def submit_complaint(
+async def submit_complaint(
     title: str = Form(...),
     description: str = Form(""),
     damage_type: str = Form(...),
@@ -146,10 +133,8 @@ def submit_complaint(
 
     media_path = None
     if photo and photo.filename:
-        dest = os.path.join(MEDIA_DIR, f"{int(time.time()*1000)}_{photo.filename}")
-        with open(dest, "wb") as f:
-            shutil.copyfileobj(photo.file, f)
-        media_path = dest
+        filename = f"{int(time.time()*1000)}_{photo.filename}"
+        media_path = upload_complaint_photo(await photo.read(), filename)
 
     complaint = Complaint(
         user_id=current.id,
@@ -179,6 +164,37 @@ def get_complaint(complaint_id: str, current: User = Depends(get_current_user), 
         raise HTTPException(403, "Access denied")
     return _complaint_detail_out(complaint, complaint.user_email, db)
 
+@app.patch("/complaints/{complaint_id}", response_model=ComplaintDetailOut)
+async def update_complaint(
+    complaint_id: str,
+    title: str = Form(None),
+    description: str = Form(None),
+    damage_type: str = Form(None),
+    photo: UploadFile = File(None),
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    complaint = db.get(Complaint, complaint_id)
+    if not complaint:
+        raise HTTPException(404, "Complaint not found")
+    if complaint.user_id != current.id:
+        raise HTTPException(403, "You can only edit your own complaints")
+    if complaint.status not in ("PENDING", "OPEN"):
+        raise HTTPException(403, "Only PENDING or OPEN complaints can be edited")
+    if title is not None:
+        complaint.title = title.strip()
+    if description is not None:
+        complaint.description = description.strip()
+    if damage_type is not None:
+        complaint.damage_type = damage_type
+    if photo and photo.filename:
+        if complaint.media_path:
+            delete_file(COMPLAINT_BUCKET, complaint.media_path)
+        filename = f"{int(time.time()*1000)}_{photo.filename}"
+        complaint.media_path = upload_complaint_photo(await photo.read(), filename)
+    db.commit(); db.refresh(complaint)
+    return _complaint_detail_out(complaint, complaint.user_email, db)
+
 @app.delete("/complaints/{complaint_id}", response_model=MessageOut)
 def delete_complaint(complaint_id: str, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
     complaint = db.get(Complaint, complaint_id)
@@ -188,17 +204,18 @@ def delete_complaint(complaint_id: str, current: User = Depends(get_current_user
         raise HTTPException(403, "You can only delete your own complaints")
     if complaint.status != "PENDING":
         raise HTTPException(403, "Only pending complaints can be deleted")
-    # Remove photo file if present
-    if complaint.media_path and os.path.isfile(complaint.media_path):
-        os.remove(complaint.media_path)
+    if complaint.media_path:
+        delete_file(COMPLAINT_BUCKET, complaint.media_path)
     db.delete(complaint); db.commit()
     return {"message": "Complaint deleted successfully"}
 
 def _complaint_detail_out(c: Complaint, submitted_by: str, db: Session) -> dict:
     media_url = None
     if c.media_path:
-        filename = os.path.basename(c.media_path)
-        media_url = f"/media/{filename}"
+        try:
+            media_url = get_signed_url(COMPLAINT_BUCKET, c.media_path, expires_in=3600)
+        except Exception:
+            media_url = None
     return {
         "id": c.id,
         "title": c.title,
@@ -375,6 +392,22 @@ def get_survey(survey_id: str, current: User = Depends(get_current_user), db: Se
         "submitted_at": survey.submitted_at,
     }
 
+@app.get("/surveys/{survey_id}/video-urls")
+def get_survey_video_urls(
+    survey_id: str,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Return signed Supabase URLs for all uploaded video chunks of a survey."""
+    survey = db.get(Survey, survey_id)
+    if not survey:
+        raise HTTPException(404, "Survey not found")
+    if current.role != "admin" and survey.user_id != current.id:
+        raise HTTPException(403, "Access denied")
+    paths = list_survey_files(current.id, survey_id)
+    urls = [get_signed_url(SURVEY_BUCKET, p) for p in paths]
+    return {"urls": urls}
+
 @app.post("/surveys/{survey_id}/chunks", response_model=ChunkOut, status_code=201)
 async def upload_chunk(
     survey_id: str,
@@ -393,19 +426,10 @@ async def upload_chunk(
         raise HTTPException(403, "Access denied")
 
     chunk_id = str(uuid.uuid4())
-    dest_dir = os.path.join(SURVEYS_DIR, current.id, survey_id)
-    os.makedirs(dest_dir, exist_ok=True)
-
-    video_dest = os.path.join(dest_dir, f"{chunk_id}_{video.filename}")
-    with open(video_dest, "wb") as f:
-        shutil.copyfileobj(video.file, f)
-
+    upload_survey_video(await video.read(), f"{chunk_id}_{video.filename}", current.id, survey_id)
     if gps and gps.filename:
-        gps_dest = os.path.join(dest_dir, f"{chunk_id}_gps.json")
-        with open(gps_dest, "wb") as f:
-            shutil.copyfileobj(gps.file, f)
+        upload_survey_video(await gps.read(), f"{chunk_id}_gps.json", current.id, survey_id)
 
-    # Update survey metadata from latest chunk
     survey.course_id = survey_id
     survey.time_of_day = time_of_day
     survey.recorded_at = recorded_at
@@ -427,18 +451,9 @@ async def upload_chunk_legacy(
     db: Session = Depends(get_db)
 ):
     chunk_id = str(uuid.uuid4())
-    dest_dir = os.path.join(SURVEYS_DIR, current.id, course_id)
-    os.makedirs(dest_dir, exist_ok=True)
-
-    video_dest = os.path.join(dest_dir, f"{chunk_id}_{video.filename}")
-    with open(video_dest, "wb") as f:
-        shutil.copyfileobj(video.file, f)
-
+    upload_survey_video(await video.read(), f"{chunk_id}_{video.filename}", current.id, course_id)
     if gps and gps.filename:
-        gps_dest = os.path.join(dest_dir, f"{chunk_id}_gps.json")
-        with open(gps_dest, "wb") as f:
-            shutil.copyfileobj(gps.file, f)
-
+        upload_survey_video(await gps.read(), f"{chunk_id}_gps.json", current.id, course_id)
     return {"chunk_id": chunk_id, "message": "Chunk received"}
 
 
@@ -482,11 +497,10 @@ def admin_approve_deletion(
         raise HTTPException(400, "Request is not pending")
     user = db.get(User, req.user_id)
     if user:
-        # Delete user's complaints and their media files
         user_complaints = db.query(Complaint).filter(Complaint.user_id == req.user_id).all()
         for c in user_complaints:
-            if c.media_path and os.path.isfile(c.media_path):
-                os.remove(c.media_path)
+            if c.media_path:
+                delete_file(COMPLAINT_BUCKET, c.media_path)
             db.delete(c)
         # Delete user's surveys
         db.query(Survey).filter(Survey.user_id == req.user_id).delete()

@@ -18,7 +18,8 @@ from schemas import (
 from auth import hash_password, verify_password, create_access_token
 from settings import settings
 from storage import (
-    upload_complaint_photo, upload_survey_video,
+    upload_complaint_photo, upload_survey_video, upload_survey_gps,
+    download_survey_gps,
     get_signed_url, list_survey_files, delete_file,
     COMPLAINT_BUCKET, SURVEY_BUCKET,
 )
@@ -220,8 +221,6 @@ def delete_complaint(complaint_id: str, current: User = Depends(get_current_user
         raise HTTPException(404, "Complaint not found")
     if complaint.user_id != current.id:
         raise HTTPException(403, "You can only delete your own complaints")
-    if complaint.status != "PENDING":
-        raise HTTPException(403, "Only pending complaints can be deleted")
     if complaint.media_path:
         delete_file(COMPLAINT_BUCKET, complaint.media_path)
     db.delete(complaint); db.commit()
@@ -303,6 +302,36 @@ def admin_list_surveys(admin: User = Depends(require_admin), db: Session = Depen
         "status": s.status,
         "has_video": s.course_id is not None
     } for s in surveys]
+
+@app.patch("/admin/surveys/{survey_id}/status", response_model=MessageOut)
+def admin_update_survey_status(
+    survey_id: str,
+    body: UpdateComplaintStatusIn,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    survey = db.get(Survey, survey_id)
+    if not survey:
+        raise HTTPException(404, "Survey not found")
+    survey.status = body.status
+    db.commit()
+    return {"message": "Survey status updated"}
+
+@app.get("/admin/surveys/{survey_id}/gps-track")
+def admin_get_survey_gps_track(
+    survey_id: str,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    survey = db.get(Survey, survey_id)
+    if not survey:
+        raise HTTPException(404, "Survey not found")
+    points = download_survey_gps(survey.user_id, survey_id)
+    return {
+        "survey_id": survey_id,
+        "title": survey.title,
+        "points": [{"lat": p["lat"], "lng": p["lng"]} for p in points if "lat" in p and "lng" in p]
+    }
 
 @app.get("/admin/users", response_model=List[AdminUserOut])
 def admin_list_users(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
@@ -436,6 +465,24 @@ def list_surveys(current: User = Depends(get_current_user), db: Session = Depend
         surveys = db.query(Survey).filter(Survey.user_id == current.id).all()
     return [{"id": s.id, "title": s.title, "description": s.description, "submitted_at": s.submitted_at} for s in surveys]
 
+@app.delete("/surveys/{survey_id}", response_model=MessageOut)
+def delete_survey(survey_id: str, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    survey = db.get(Survey, survey_id)
+    if not survey:
+        raise HTTPException(404, "Survey not found")
+    if survey.user_id != current.id:
+        raise HTTPException(403, "You can only delete your own surveys")
+    if survey.course_id:
+        # Delete all uploaded video chunks from Supabase storage
+        try:
+            paths = list_survey_files(current.id, survey_id)
+            for path in paths:
+                delete_file(SURVEY_BUCKET, path)
+        except Exception:
+            pass  # Storage cleanup is best-effort
+    db.delete(survey); db.commit()
+    return {"message": "Survey deleted successfully"}
+
 @app.get("/surveys/{survey_id}", response_model=SurveyDetailOut)
 def get_survey(survey_id: str, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
     survey = db.get(Survey, survey_id)
@@ -467,7 +514,7 @@ def get_survey_video_urls(
         raise HTTPException(404, "Survey not found")
     if current.role not in ("admin", "super_admin") and survey.user_id != current.id:
         raise HTTPException(403, "Access denied")
-    paths = list_survey_files(current.id, survey_id)
+    paths = list_survey_files(survey.user_id, survey_id)
     urls = [get_signed_url(SURVEY_BUCKET, p) for p in paths]
     return {"urls": urls}
 
@@ -491,7 +538,7 @@ async def upload_chunk(
     chunk_id = str(uuid.uuid4())
     upload_survey_video(await video.read(), f"{chunk_id}_{video.filename}", current.id, survey_id)
     if gps and gps.filename:
-        upload_survey_video(await gps.read(), f"{chunk_id}_gps.json", current.id, survey_id)
+        upload_survey_gps(await gps.read(), f"{chunk_id}_gps.json", current.id, survey_id)
 
     survey.course_id = survey_id
     survey.time_of_day = time_of_day

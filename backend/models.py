@@ -33,7 +33,7 @@ class Complaint(Base):
     title = Column(String, nullable=False)          # uniqueness enforced at route level
     description = Column(String, nullable=True)
     damage_type = Column(String, nullable=False)
-    status = Column(String, default="PENDING", nullable=False)
+    status = Column(String, default="OPEN", nullable=False)
     latitude = Column(Float, nullable=True)
     longitude = Column(Float, nullable=True)
     media_path = Column(String, nullable=True)
@@ -51,7 +51,7 @@ class Survey(Base):
     time_of_day = Column(String, nullable=True)
     recorded_at = Column(BigInteger, nullable=True) # epoch ms
     duration_seconds = Column(Float, nullable=True)
-    status = Column(String, default="ACTIVE", nullable=False)
+    status = Column(String, default="OPEN", nullable=False)
     latitude = Column(Float, nullable=True)
     longitude = Column(Float, nullable=True)
     submitted_at = Column(BigInteger, nullable=False)   # epoch ms

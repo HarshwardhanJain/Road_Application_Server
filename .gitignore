@@ -1,2 +1,3 @@
 backend/__pycache__
 backend/.env
+detection_model.pt

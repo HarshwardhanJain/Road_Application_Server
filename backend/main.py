@@ -1,31 +1,56 @@
 # main.py
+import json as _json
+import logging
 import time
 import uuid
-from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File, Form
+from contextlib import asynccontextmanager
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-8s  %(name)s  %(message)s",
+    datefmt="%H:%M:%S",
+)
+
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, UploadFile, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from jose import jwt, JWTError
 from sqlalchemy.orm import Session
-from database import Base, engine, get_db
-from models import User, Complaint, Survey, AccountDeletionRequest
-from schemas import (
-    RegisterIn, RegisterOut, LoginIn, TokenOut, MeOut, UpdateProfileIn,
-    ComplaintListItem, ComplaintDetailOut, UpdateComplaintStatusIn,
-    AdminComplaintOut, AdminUserOut, AdminSurveyOut, BanUserIn, WarnUserIn, MessageOut,
-    ChunkOut,
-    SurveyIn, SurveyListItem, SurveyDetailOut,
-    AccountDeletionRequestIn, AdminDeletionRequestOut,
-)
+
 from auth import hash_password, verify_password, create_access_token
+from database import Base, engine, get_db
+from detection_tasks import schedule_complaint_detection, schedule_survey_detection
+from ml_inference import is_model_loaded, load_model
+from models import AccountDeletionRequest, Complaint, DetectionResult, Survey, User
+from schemas import (
+    AccountDeletionRequestIn, AdminComplaintOut, AdminDeletionRequestOut,
+    AdminSurveyOut, AdminUserOut, BanUserIn, ChunkOut,
+    ComplaintDetailOut, ComplaintListItem, DetectionResultOut,
+    MessageOut, MeOut, RegisterIn, RegisterOut, LoginIn, TokenOut,
+    SurveyDetailOut, SurveyIn, SurveyListItem, UpdateComplaintStatusIn,
+    UpdateProfileIn, WarnUserIn,
+)
 from settings import settings
 from storage import (
-    upload_complaint_photo, upload_survey_video, upload_survey_gps,
-    download_survey_gps,
-    get_signed_url, list_survey_files, delete_file,
-    COMPLAINT_BUCKET, SURVEY_BUCKET,
+    COMPLAINT_BUCKET, DETECTION_BUCKET, SURVEY_BUCKET, SURVEY_GPS_BUCKET,
+    delete_file, download_survey_gps, get_signed_url,
+    list_survey_files, list_survey_gps_files,
+    upload_complaint_photo, upload_survey_gps, upload_survey_video,
 )
 from typing import List
 
-app = FastAPI(title="Road Damage API")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Load ML model at startup in a thread (non-blocking)."""
+    import asyncio
+    logging.getLogger("startup").info("Loading YOLOv11x model — this may take a few seconds...")
+    await asyncio.get_event_loop().run_in_executor(None, load_model)
+    status_msg = "✓ Model loaded and ready" if is_model_loaded() else "✗ Model failed to load — check model path"
+    logging.getLogger("startup").info(status_msg)
+    yield
+
+
+app = FastAPI(title="Road Damage API", lifespan=lifespan)
 Base.metadata.create_all(bind=engine)
 
 # ── One-time data migration: rename legacy "user" role to "citizen" ────────────
@@ -76,6 +101,12 @@ def require_super_admin(current: User = Depends(get_current_user)) -> User:
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/admin/ml-status")
+def ml_status(admin: User = Depends(require_admin)):
+    """Debug endpoint: check whether the detection model loaded successfully."""
+    return {"loaded": is_model_loaded(), "model": "yolov11x"}
 
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
@@ -137,6 +168,7 @@ def delete_my_account(admin: User = Depends(require_admin), db: Session = Depend
 
 @app.post("/complaints", response_model=ComplaintDetailOut, status_code=201)
 async def submit_complaint(
+    background_tasks: BackgroundTasks,
     title: str = Form(...),
     description: str = Form(""),
     damage_type: str = Form(...),
@@ -147,13 +179,14 @@ async def submit_complaint(
     current: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    if db.query(Complaint).filter(Complaint.title == title).first():
-        raise HTTPException(400, "A complaint with this title already exists. Please use a unique title.")
-
     media_path = None
     if photo and photo.filename:
         filename = f"{int(time.time()*1000)}_{photo.filename}"
         media_path = upload_complaint_photo(await photo.read(), filename)
+
+    # If a photo was uploaded, go straight to IN_REVIEW so the model can process it.
+    # Without a photo there's nothing to analyse — stay OPEN.
+    initial_status = "IN_REVIEW" if media_path else "OPEN"
 
     complaint = Complaint(
         user_id=current.id,
@@ -161,12 +194,17 @@ async def submit_complaint(
         title=title,
         description=description,
         damage_type=damage_type,
+        status=initial_status,
         latitude=latitude,
         longitude=longitude,
         media_path=media_path,
         submitted_at=submitted_at or int(time.time() * 1000)
     )
     db.add(complaint); db.commit(); db.refresh(complaint)
+
+    if media_path:
+        background_tasks.add_task(schedule_complaint_detection, complaint.id)
+
     return _complaint_detail_out(complaint, current.email, db)
 
 @app.get("/complaints", response_model=List[ComplaintListItem])
@@ -223,8 +261,50 @@ def delete_complaint(complaint_id: str, current: User = Depends(get_current_user
         raise HTTPException(403, "You can only delete your own complaints")
     if complaint.media_path:
         delete_file(COMPLAINT_BUCKET, complaint.media_path)
-    db.delete(complaint); db.commit()
+    det = (db.query(DetectionResult)
+           .filter(DetectionResult.source_type == "COMPLAINT", DetectionResult.source_id == complaint_id)
+           .first())
+    if det:
+        if det.annotated_image_path:
+            try:
+                delete_file(DETECTION_BUCKET, det.annotated_image_path)
+            except Exception:
+                pass
+        db.delete(det)
+    db.delete(complaint)
+    db.commit()
     return {"message": "Complaint deleted successfully"}
+
+def _get_detection_out(db: Session, source_type: str, source_id: str) -> DetectionResultOut | None:
+    """Fetch the latest detection result for a complaint or survey."""
+    r = (
+        db.query(DetectionResult)
+        .filter(DetectionResult.source_type == source_type, DetectionResult.source_id == source_id)
+        .order_by(DetectionResult.detected_at.desc())
+        .first()
+    )
+    if not r:
+        return None
+    annotated_url = None
+    if r.annotated_image_path:
+        try:
+            annotated_url = get_signed_url(DETECTION_BUCKET, r.annotated_image_path, expires_in=3600)
+        except Exception:
+            annotated_url = None
+    return DetectionResultOut(
+        detected=r.detected,
+        detection_count=r.detection_count,
+        best_confidence=r.best_confidence,
+        best_damage_type=r.best_damage_type,
+        severity=r.severity,
+        bbox=[r.bbox_x1, r.bbox_y1, r.bbox_x2, r.bbox_y2] if r.bbox_x1 is not None else None,
+        annotated_image_url=annotated_url,
+        all_detections=_json.loads(r.all_detections_json) if r.all_detections_json else None,
+        frames_processed=r.frames_processed,
+        processing_time_ms=r.processing_time_ms,
+        detected_at=int(r.detected_at.timestamp() * 1000) if r.detected_at else None,
+    )
+
 
 def _complaint_detail_out(c: Complaint, submitted_by: str, db: Session) -> dict:
     media_url = None
@@ -244,6 +324,7 @@ def _complaint_detail_out(c: Complaint, submitted_by: str, db: Session) -> dict:
         "submitted_at": c.submitted_at,
         "submitted_by": submitted_by,
         "media_url": media_url,
+        "detection": _get_detection_out(db, "COMPLAINT", c.id),
     }
 
 
@@ -253,6 +334,25 @@ def _complaint_detail_out(c: Complaint, submitted_by: str, db: Session) -> dict:
 def admin_list_complaints(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     complaints = db.query(Complaint).all()
     return [_admin_complaint_out(c, db) for c in complaints]
+
+@app.post("/admin/complaints/{complaint_id}/run-detection", response_model=MessageOut)
+def admin_run_complaint_detection(
+    complaint_id: str,
+    background_tasks: BackgroundTasks,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    """Manually trigger AI detection on an existing complaint (for backfilling)."""
+    complaint = db.get(Complaint, complaint_id)
+    if not complaint:
+        raise HTTPException(404, "Complaint not found")
+    if not complaint.media_path:
+        raise HTTPException(400, "Complaint has no photo to analyse")
+    complaint.status = "IN_REVIEW"
+    db.commit()
+    background_tasks.add_task(schedule_complaint_detection, complaint_id)
+    return {"message": "Detection queued"}
+
 
 @app.patch("/admin/complaints/{complaint_id}/status", response_model=MessageOut)
 def admin_update_complaint_status(
@@ -284,7 +384,8 @@ def _admin_complaint_out(c: Complaint, db: Session) -> dict:
         "submitted_at": c.submitted_at,
         "latitude": c.latitude,
         "longitude": c.longitude,
-        "has_photo": c.media_path is not None
+        "has_photo": c.media_path is not None,
+        "detection": _get_detection_out(db, "COMPLAINT", c.id),
     }
 
 
@@ -300,7 +401,8 @@ def admin_list_surveys(admin: User = Depends(require_admin), db: Session = Depen
         "submitted_by": s.user_email,
         "submitted_at": s.submitted_at,
         "status": s.status,
-        "has_video": s.course_id is not None
+        "has_video": s.course_id is not None,
+        "detection": _get_detection_out(db, "SURVEY", s.id),
     } for s in surveys]
 
 @app.patch("/admin/surveys/{survey_id}/status", response_model=MessageOut)
@@ -472,15 +574,30 @@ def delete_survey(survey_id: str, current: User = Depends(get_current_user), db:
         raise HTTPException(404, "Survey not found")
     if survey.user_id != current.id:
         raise HTTPException(403, "You can only delete your own surveys")
-    if survey.course_id:
-        # Delete all uploaded video chunks from Supabase storage
-        try:
-            paths = list_survey_files(current.id, survey_id)
-            for path in paths:
-                delete_file(SURVEY_BUCKET, path)
-        except Exception:
-            pass  # Storage cleanup is best-effort
-    db.delete(survey); db.commit()
+    # Delete all storage files (best-effort)
+    try:
+        for path in list_survey_files(current.id, survey_id):
+            delete_file(SURVEY_BUCKET, path)
+    except Exception:
+        pass
+    try:
+        for path in list_survey_gps_files(current.id, survey_id):
+            delete_file(SURVEY_GPS_BUCKET, path)
+    except Exception:
+        pass
+    # Delete detection result and its annotated image
+    det = (db.query(DetectionResult)
+           .filter(DetectionResult.source_type == "SURVEY", DetectionResult.source_id == survey_id)
+           .first())
+    if det:
+        if det.annotated_image_path:
+            try:
+                delete_file(DETECTION_BUCKET, det.annotated_image_path)
+            except Exception:
+                pass
+        db.delete(det)
+    db.delete(survey)
+    db.commit()
     return {"message": "Survey deleted successfully"}
 
 @app.get("/surveys/{survey_id}", response_model=SurveyDetailOut)
@@ -547,6 +664,32 @@ async def upload_chunk(
     db.commit()
 
     return {"chunk_id": chunk_id, "message": "Chunk received"}
+
+@app.post("/surveys/{survey_id}/finalize", response_model=MessageOut)
+def finalize_survey(
+    survey_id: str,
+    background_tasks: BackgroundTasks,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Called by the app after all video chunks have been uploaded.
+    Sets status to IN_REVIEW and queues AI damage detection.
+    """
+    survey = db.get(Survey, survey_id)
+    if not survey:
+        raise HTTPException(404, "Survey not found")
+    if current.role not in ("admin", "super_admin") and survey.user_id != current.id:
+        raise HTTPException(403, "Access denied")
+    if survey.status != "OPEN":
+        raise HTTPException(400, "Survey has already been submitted for analysis")
+    if not survey.course_id:
+        raise HTTPException(400, "No video chunks uploaded yet — nothing to analyse")
+    survey.status = "IN_REVIEW"
+    db.commit()
+    background_tasks.add_task(schedule_survey_detection, survey.id)
+    return {"message": "Survey submitted for AI analysis"}
+
 
 # Keep the old /surveys/chunks endpoint working for backward compatibility
 @app.post("/surveys/chunks", response_model=ChunkOut, status_code=201)

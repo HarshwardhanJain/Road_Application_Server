@@ -1,5 +1,6 @@
 # schemas.py
 from pydantic import BaseModel, EmailStr, Field
+from typing import Any
 
 class RegisterIn(BaseModel):
     first_name: str = Field(min_length=1, max_length=50)
@@ -37,6 +38,22 @@ class UpdateProfileIn(BaseModel):
     mobile: str | None = None
 
 
+# ── Detection results ─────────────────────────────────────────────────────────
+
+class DetectionResultOut(BaseModel):
+    detected: bool
+    detection_count: int
+    best_confidence: float | None
+    best_damage_type: str | None
+    severity: str | None
+    bbox: list[float] | None = None
+    annotated_image_url: str | None = None   # signed URL, generated at API response time
+    all_detections: list[dict[str, Any]] | None = None  # parsed from JSON column
+    frames_processed: int | None = None
+    processing_time_ms: int | None = None
+    detected_at: int | None = None           # epoch ms
+
+
 # ── Complaints ────────────────────────────────────────────────────────────────
 
 class ComplaintListItem(BaseModel):
@@ -58,6 +75,7 @@ class ComplaintDetailOut(BaseModel):
     submitted_at: int
     submitted_by: str
     media_url: str | None
+    detection: DetectionResultOut | None = None
 
 class UpdateComplaintStatusIn(BaseModel):
     status: str
@@ -76,6 +94,7 @@ class AdminComplaintOut(BaseModel):
     latitude: float | None
     longitude: float | None
     has_photo: bool = False
+    detection: DetectionResultOut | None = None
 
 class AdminUserOut(BaseModel):
     id: str
@@ -112,6 +131,7 @@ class AdminSurveyOut(BaseModel):
     submitted_at: int
     status: str
     has_video: bool
+    detection: DetectionResultOut | None = None
 
 
 # ── Surveys ───────────────────────────────────────────────────────────────────

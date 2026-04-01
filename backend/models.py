@@ -1,5 +1,5 @@
 # models.py
-from sqlalchemy import Column, String, Boolean, DateTime, Float, Integer, BigInteger
+from sqlalchemy import Column, String, Boolean, DateTime, Float, Integer, BigInteger, Text
 from sqlalchemy.sql import func
 from database import Base
 import uuid
@@ -55,6 +55,43 @@ class Survey(Base):
     latitude = Column(Float, nullable=True)
     longitude = Column(Float, nullable=True)
     submitted_at = Column(BigInteger, nullable=False)   # epoch ms
+
+
+class DetectionResult(Base):
+    """Stores everything the model received (input) and returned (output) per job."""
+    __tablename__ = "detection_results"
+    id = Column(String, primary_key=True, default=gen_uuid)
+
+    # Source
+    source_type = Column(String, nullable=False, index=True)   # "COMPLAINT" | "SURVEY"
+    source_id   = Column(String, nullable=False, index=True)
+
+    # --- INPUT ---
+    input_media_path  = Column(String, nullable=True)   # Supabase path fed to model
+    frames_processed  = Column(Integer, nullable=True)  # 1 for photos, N for video
+    model_version     = Column(String, nullable=False, default="yolov11x")
+
+    # --- OUTPUT: best detection ---
+    detected          = Column(Boolean, nullable=False, default=False)
+    detection_count   = Column(Integer, nullable=False, default=0)
+    best_confidence   = Column(Float, nullable=True)
+    best_class_id     = Column(Integer, nullable=True)
+    best_damage_type  = Column(String, nullable=True)   # canonical label e.g. "POTHOLE"
+    best_class_raw    = Column(String, nullable=True)   # raw class name from model
+    severity          = Column(String, nullable=True)   # LOW | MEDIUM | HIGH | CRITICAL
+    bbox_x1           = Column(Float, nullable=True)
+    bbox_y1           = Column(Float, nullable=True)
+    bbox_x2           = Column(Float, nullable=True)
+    bbox_y2           = Column(Float, nullable=True)
+
+    # --- OUTPUT: full raw output ---
+    all_detections_json  = Column(Text, nullable=True)  # JSON array of all boxes
+    annotated_image_path = Column(String, nullable=True)  # path in detection-outputs bucket
+
+    # --- Processing metadata ---
+    processing_time_ms = Column(Integer, nullable=True)
+    error_message      = Column(String, nullable=True)  # set if inference failed
+    detected_at        = Column(DateTime(timezone=True), server_default=func.now())
 
 
 class AccountDeletionRequest(Base):

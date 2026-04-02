@@ -374,6 +374,12 @@ def admin_update_complaint_status(
 
 def _admin_complaint_out(c: Complaint, db: Session) -> dict:
     user = db.get(User, c.user_id)
+    media_url = None
+    if c.media_path:
+        try:
+            media_url = get_signed_url(COMPLAINT_BUCKET, c.media_path, expires_in=3600)
+        except Exception:
+            media_url = None
     return {
         "id": c.id,
         "title": c.title,
@@ -385,6 +391,7 @@ def _admin_complaint_out(c: Complaint, db: Session) -> dict:
         "latitude": c.latitude,
         "longitude": c.longitude,
         "has_photo": c.media_path is not None,
+        "media_url": media_url,
         "detection": _get_detection_out(db, "COMPLAINT", c.id),
     }
 

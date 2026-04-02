@@ -94,6 +94,7 @@ class AdminComplaintOut(BaseModel):
     latitude: float | None
     longitude: float | None
     has_photo: bool = False
+    media_url: str | None = None
     detection: DetectionResultOut | None = None
 
 class AdminUserOut(BaseModel):

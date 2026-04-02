@@ -56,18 +56,24 @@ def get_signed_url(bucket: str, path: str, expires_in: int = 3600) -> str:
     return res.get("signedURL") or res.get("signedUrl") or res["signedURL"]
 
 
+def _list_files(bucket: str, prefix: str) -> list[str]:
+    """List all file paths under prefix in bucket. Handles supabase-py v1 (list returns list)
+    and v2 (list returns StorageResponse with .data)."""
+    res = _client.storage.from_(bucket).list(prefix)
+    files = res.data if hasattr(res, "data") else res
+    if not files:
+        return []
+    return [f"{prefix}/{f['name']}" for f in files if f.get("name") and f["name"] != ".emptyFolderPlaceholder"]
+
+
 def list_survey_files(user_id: str, survey_id: str) -> list[str]:
     """Return storage paths of all video files for a given survey."""
-    prefix = f"{user_id}/{survey_id}"
-    files = _client.storage.from_(SURVEY_BUCKET).list(prefix)
-    return [f"{prefix}/{f['name']}" for f in files if f.get("name")]
+    return _list_files(SURVEY_BUCKET, f"{user_id}/{survey_id}")
 
 
 def list_survey_gps_files(user_id: str, survey_id: str) -> list[str]:
     """Return storage paths of all GPS JSON files for a given survey."""
-    prefix = f"{user_id}/{survey_id}"
-    files = _client.storage.from_(SURVEY_GPS_BUCKET).list(prefix)
-    return [f"{prefix}/{f['name']}" for f in files if f.get("name")]
+    return _list_files(SURVEY_GPS_BUCKET, f"{user_id}/{survey_id}")
 
 
 def delete_file(bucket: str, path: str) -> None:
@@ -80,9 +86,10 @@ def download_survey_gps(user_id: str, survey_id: str) -> list:
     import json
     prefix = f"{user_id}/{survey_id}"
     try:
-        files = _client.storage.from_(SURVEY_GPS_BUCKET).list(prefix)
+        res = _client.storage.from_(SURVEY_GPS_BUCKET).list(prefix)
+        files = res.data if hasattr(res, "data") else res
         points = []
-        for f in files:
+        for f in (files or []):
             if f.get("name") and f["name"].endswith("_gps.json"):
                 path = f"{prefix}/{f['name']}"
                 data = _client.storage.from_(SURVEY_GPS_BUCKET).download(path)

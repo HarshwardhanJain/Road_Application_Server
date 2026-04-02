@@ -581,17 +581,17 @@ def delete_survey(survey_id: str, current: User = Depends(get_current_user), db:
         raise HTTPException(404, "Survey not found")
     if survey.user_id != current.id:
         raise HTTPException(403, "You can only delete your own surveys")
-    # Delete all storage files (best-effort)
-    try:
-        for path in list_survey_files(current.id, survey_id):
+    # Delete all storage files (best-effort, log failures)
+    for path in list_survey_files(current.id, survey_id):
+        try:
             delete_file(SURVEY_BUCKET, path)
-    except Exception:
-        pass
-    try:
-        for path in list_survey_gps_files(current.id, survey_id):
+        except Exception as e:
+            logger.warning("Could not delete video %s: %s", path, e)
+    for path in list_survey_gps_files(current.id, survey_id):
+        try:
             delete_file(SURVEY_GPS_BUCKET, path)
-    except Exception:
-        pass
+        except Exception as e:
+            logger.warning("Could not delete GPS file %s: %s", path, e)
     # Delete detection result and its annotated image
     det = (db.query(DetectionResult)
            .filter(DetectionResult.source_type == "SURVEY", DetectionResult.source_id == survey_id)

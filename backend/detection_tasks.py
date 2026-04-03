@@ -31,6 +31,11 @@ logger = logging.getLogger(__name__)
 # max_workers=1 → inference jobs run serially; no concurrent model calls.
 _executor = ThreadPoolExecutor(max_workers=1)
 
+# Frames within this window that share the same damage type are treated as the
+# same physical damage (the car is still passing over it). At fps_sample=1.0
+# this equals seconds of suppression — 5 s ≈ 40–70 m of road at typical speed.
+DEDUP_FRAME_WINDOW = 5
+
 
 # ---------------------------------------------------------------------------
 # Public schedule functions — called by FastAPI BackgroundTasks
@@ -151,10 +156,13 @@ def _detect_survey(survey_id: str) -> None:
             db.commit()
             return
 
-        all_detections_agg = []  # every detection across all frames + chunks
+        all_detections_agg = []  # unique damage instances across the whole survey
         best_overall = None
         best_annotated_bytes = None
         frame_count = 0
+        global_frame_idx = 0
+        # damage_type → last global frame index where that type was counted
+        _last_seen: dict[str, int] = {}
 
         for path in video_paths:
             logger.info("  Processing chunk: %s", path)
@@ -163,13 +171,20 @@ def _detect_survey(survey_id: str) -> None:
 
             for idx, frame_bytes in enumerate(frames):
                 frame_count += 1
+                global_frame_idx += 1
                 r = run_inference_on_image(frame_bytes)
 
-                # Tag each detection with its source chunk + frame index
                 for d in r["all_detections"]:
                     d["chunk"] = path
                     d["frame_idx"] = idx
-                all_detections_agg.extend(r["all_detections"])
+
+                    # Cross-frame dedup: suppress re-counting the same damage type
+                    # if it was already detected within DEDUP_FRAME_WINDOW frames.
+                    dtype = d.get("damage_type", d["class_name"])
+                    last = _last_seen.get(dtype, -(DEDUP_FRAME_WINDOW + 1))
+                    if global_frame_idx - last > DEDUP_FRAME_WINDOW:
+                        all_detections_agg.append(d)
+                        _last_seen[dtype] = global_frame_idx
 
                 if r["detected"] and r["best"]:
                     if (best_overall is None or
@@ -213,7 +228,7 @@ def _detect_survey(survey_id: str) -> None:
         db.commit()
 
         logger.info(
-            "Survey %s → %s (%d chunks, %d frames, %d detections, best_conf=%.2f)",
+            "Survey %s → %s (%d chunks, %d frames, %d unique detections, best_conf=%.2f)",
             survey_id, s.status, len(video_paths), frame_count,
             len(all_detections_agg),
             best_overall["confidence"] if best_overall else 0.0,

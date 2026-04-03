@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 MODEL_PATH = Path(__file__).parent.parent / "detection_model.pt"
 CONFIDENCE_THRESHOLD = 0.20
+IOU_THRESHOLD        = 0.50  # NMS IoU threshold — boxes overlapping > 50% are suppressed
 
 _model = None  # ultralytics YOLO singleton — set once at startup
 
@@ -69,7 +70,7 @@ def run_inference_on_image(image_bytes: bytes) -> dict:
     t0 = time.time()
 
     image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    results = _model(image, conf=CONFIDENCE_THRESHOLD, verbose=False)[0]
+    results = _model(image, conf=CONFIDENCE_THRESHOLD, iou=IOU_THRESHOLD, verbose=False)[0]
 
     elapsed_ms = int((time.time() - t0) * 1000)
 
@@ -81,9 +82,10 @@ def run_inference_on_image(image_bytes: bytes) -> dict:
         conf = round(float(boxes.conf[i]), 4)
         xyxy = boxes.xyxy[i].tolist()
         all_detections.append({
-            "class_id":   cls_id,
-            "class_name": results.names.get(cls_id, "UNKNOWN"),
-            "confidence": conf,
+            "class_id":    cls_id,
+            "class_name":  results.names.get(cls_id, "UNKNOWN"),
+            "damage_type": _map_class(cls_id, results.names),
+            "confidence":  conf,
             "x1": round(xyxy[0], 1),
             "y1": round(xyxy[1], 1),
             "x2": round(xyxy[2], 1),

@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from database import SessionLocal
 from ml_inference import (
+    annotate_video,
     extract_video_frames,
     is_model_loaded,
     run_inference_on_image,
@@ -24,6 +25,7 @@ from storage import (
     _client,
     list_survey_files,
     upload_detection_image,
+    upload_detection_video,
 )
 
 logger = logging.getLogger(__name__)
@@ -145,6 +147,7 @@ def _detect_survey(survey_id: str) -> None:
 
         logger.info("Starting detection for survey %s (user=%s)", survey_id, s.user_id)
 
+        # ── Step 1: download all video chunks ───────────────────────────────
         chunk_paths = list_survey_files(s.user_id, survey_id)
         video_paths = [p for p in chunk_paths if p.endswith((".mp4", ".mov", ".avi"))]
 
@@ -156,41 +159,91 @@ def _detect_survey(survey_id: str) -> None:
             db.commit()
             return
 
-        all_detections_agg = []  # unique damage instances across the whole survey
-        best_overall = None
-        best_annotated_bytes = None
-        frame_count = 0
-        global_frame_idx = 0
-        # damage_type → last global frame index where that type was counted
-        _last_seen: dict[str, int] = {}
-
+        downloaded: list[tuple[str, bytes]] = []  # (storage_path, video_bytes)
         for path in video_paths:
-            logger.info("  Processing chunk: %s", path)
-            video_bytes = _client.storage.from_(SURVEY_BUCKET).download(path)
-            frames = extract_video_frames(video_bytes, fps_sample=1.0)
+            try:
+                video_bytes = _client.storage.from_(SURVEY_BUCKET).download(path)
+                downloaded.append((path, video_bytes))
+                logger.info("  Downloaded chunk: %s (%d bytes)", path, len(video_bytes))
+            except Exception:
+                logger.exception("  Could not download chunk %s — skipping", path)
+
+        if not downloaded:
+            logger.warning("Survey %s — all chunk downloads failed", survey_id)
+            _save_error_result(db, "SURVEY", survey_id)
+            s.status = "OPEN"
+            db.commit()
+            return
+
+        # ── Step 2: run model on every chunk ────────────────────────────────
+        all_detections_agg = []
+        best_overall       = None
+        best_annotated_bytes = None
+        frame_count        = 0
+        global_frame_idx   = 0
+        _last_seen: dict[str, int] = {}
+        annotated_videos: list[tuple[str, bytes]] = []  # (upload_path, annotated_bytes)
+
+        for path, video_bytes in downloaded:
+            logger.info("  Analysing chunk: %s", path)
+
+            # Annotate the full video
+            try:
+                chunk_filename = path.split("/")[-1]
+                base_name = chunk_filename
+                for ext in (".mov", ".avi", ".mkv", ".MP4", ".MOV", ".AVI"):
+                    if base_name.endswith(ext):
+                        base_name = base_name[: -len(ext)] + ".mp4"
+                        break
+                if not base_name.endswith(".mp4"):
+                    base_name += ".mp4"
+                ann_bytes = annotate_video(video_bytes)
+                annotated_videos.append((f"surveys/{survey_id}/annotated_{base_name}", ann_bytes))
+                logger.info("  Annotated video ready: %d bytes", len(ann_bytes))
+            except Exception:
+                logger.exception("  Could not annotate chunk %s", path)
+
+            # Extract frames and run inference for damage aggregation
+            try:
+                frames = extract_video_frames(video_bytes, fps_sample=1.0)
+            except Exception:
+                logger.exception("  Could not extract frames from chunk %s — skipping inference", path)
+                continue
+
+            if not frames:
+                logger.warning("  No frames extracted from chunk %s", path)
+                continue
 
             for idx, frame_bytes in enumerate(frames):
-                frame_count += 1
+                frame_count    += 1
                 global_frame_idx += 1
-                r = run_inference_on_image(frame_bytes)
+                try:
+                    r = run_inference_on_image(frame_bytes)
+                except Exception:
+                    logger.exception("  Inference failed on frame %d of chunk %s", idx, path)
+                    continue
 
                 for d in r["all_detections"]:
-                    d["chunk"] = path
+                    d["chunk"]     = path
                     d["frame_idx"] = idx
-
-                    # Cross-frame dedup: suppress re-counting the same damage type
-                    # if it was already detected within DEDUP_FRAME_WINDOW frames.
                     dtype = d.get("damage_type", d["class_name"])
-                    last = _last_seen.get(dtype, -(DEDUP_FRAME_WINDOW + 1))
+                    last  = _last_seen.get(dtype, -(DEDUP_FRAME_WINDOW + 1))
                     if global_frame_idx - last > DEDUP_FRAME_WINDOW:
                         all_detections_agg.append(d)
                         _last_seen[dtype] = global_frame_idx
 
                 if r["detected"] and r["best"]:
-                    if (best_overall is None or
-                            r["best"]["confidence"] > best_overall["confidence"]):
-                        best_overall = r["best"]
+                    if best_overall is None or r["best"]["confidence"] > best_overall["confidence"]:
+                        best_overall         = r["best"]
                         best_annotated_bytes = r["annotated_image_bytes"]
+
+        # ── Step 3: upload annotated videos to detection-outputs bucket ──────
+        for ann_path, ann_bytes in annotated_videos:
+            try:
+                upload_detection_video(ann_bytes, ann_path)
+                logger.info("  Uploaded annotated video: %s", ann_path)
+            except Exception:
+                logger.exception("  Could not upload annotated video %s", ann_path)
 
         # Upload best annotated frame (non-fatal)
         annotated_path = None
@@ -199,7 +252,7 @@ def _detect_survey(survey_id: str) -> None:
                 annotated_path = f"surveys/{survey_id}_best_frame_annotated.jpg"
                 upload_detection_image(best_annotated_bytes, annotated_path)
             except Exception:
-                logger.warning("Could not upload annotated image for survey %s — bucket may not exist yet", survey_id)
+                logger.warning("Could not upload best-frame image for survey %s", survey_id)
                 annotated_path = None
 
         detected = best_overall is not None

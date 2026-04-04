@@ -7,7 +7,6 @@ comprehensive result dict with every detection, the best detection,
 the annotated image bytes, and timing info.
 """
 
-import io
 import logging
 import os
 import time
@@ -15,27 +14,40 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image
 
 logger = logging.getLogger(__name__)
 
 MODEL_PATH = Path(__file__).parent.parent / "detection_model.pt"
 CONFIDENCE_THRESHOLD = 0.20
 IOU_THRESHOLD        = 0.50  # NMS IoU threshold — boxes overlapping > 50% are suppressed
+INFERENCE_IMGSZ      = 1280  # larger than the default 640 — better for thin cracks / small damage
 
-_model = None  # ultralytics YOLO singleton — set once at startup
+_model  = None   # ultralytics YOLO singleton — set once at startup
+_device = "cpu"  # "cuda" when a GPU is available, "cpu" otherwise
 
 
 def load_model() -> None:
     """Load YOLOv11x model into memory. Call once at server startup."""
-    global _model
+    global _model, _device
     if not MODEL_PATH.exists():
         logger.error("detection_model.pt not found at %s — inference disabled", MODEL_PATH)
         return
     try:
+        import torch
+        if torch.cuda.is_available():
+            _device = "cuda"
+            logger.info("CUDA GPU detected: %s — inference will run on GPU", torch.cuda.get_device_name(0))
+        else:
+            _device = "cpu"
+            logger.info("No CUDA GPU detected — inference will run on CPU")
+
         from ultralytics import YOLO
         _model = YOLO(str(MODEL_PATH))
-        logger.info("YOLOv11x model loaded successfully from %s", MODEL_PATH)
+        # Warm-up pass so the first real inference isn't penalised by JIT compilation
+        _model(np.zeros((640, 640, 3), dtype=np.uint8),
+               device=_device, imgsz=INFERENCE_IMGSZ, verbose=False)
+        logger.info("YOLOv11x model loaded successfully from %s (device=%s, imgsz=%d)",
+                    MODEL_PATH, _device, INFERENCE_IMGSZ)
         logger.info("Model classes: %s", _model.names)
     except Exception:
         logger.exception("Failed to load YOLOv11x model — inference disabled")
@@ -47,40 +59,42 @@ def is_model_loaded() -> bool:
 
 
 def run_inference_on_image(image_bytes: bytes) -> dict:
-    """
-    Run YOLOv11x inference on raw image bytes.
+    """Run YOLOv11x inference on raw image bytes (JPEG/PNG/etc)."""
+    t0 = time.time()
+    arr = np.frombuffer(image_bytes, np.uint8)
+    frame_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    result = _infer_on_frame(frame_bgr)
+    result["processing_time_ms"] = int((time.time() - t0) * 1000)
+    return result
 
-    Returns a dict:
-    {
-        "detected":              bool,    # True if any box >= CONFIDENCE_THRESHOLD
-        "detection_count":       int,     # total number of boxes returned by model
-        "best": {                         # highest-confidence detection, or None
-            "confidence":        float,
-            "class_id":          int,
-            "class_name_raw":    str,     # raw model class name
-            "damage_type":       str,     # mapped canonical label (POTHOLE, CRACK, ...)
-            "severity":          str,     # LOW | MEDIUM | HIGH | CRITICAL
-            "bbox":              [x1, y1, x2, y2],
-        } | None,
-        "all_detections":        list[dict],  # every box from model output
-        "annotated_image_bytes": bytes,       # JPEG with bounding boxes drawn
-        "processing_time_ms":    int,
-    }
+
+def _infer_on_frame(frame_bgr: np.ndarray) -> dict:
+    """
+    Core inference on a BGR numpy array (no JPEG encode/decode round-trip).
+
+    Returns the standard result dict (processing_time_ms is 0 — caller fills it).
     """
     t0 = time.time()
 
-    image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    results = _model(image, conf=CONFIDENCE_THRESHOLD, iou=IOU_THRESHOLD, verbose=False)[0]
+    # Ultralytics expects RGB; pass the numpy array directly — no re-encoding.
+    frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    results = _model(
+        frame_rgb,
+        conf=CONFIDENCE_THRESHOLD,
+        iou=IOU_THRESHOLD,
+        imgsz=INFERENCE_IMGSZ,
+        device=_device,
+        verbose=False,
+    )[0]
 
     elapsed_ms = int((time.time() - t0) * 1000)
 
-    # Collect all detections
     boxes = results.boxes
     all_detections = []
     for i in range(len(boxes)):
         cls_id = int(boxes.cls[i])
-        conf = round(float(boxes.conf[i]), 4)
-        xyxy = boxes.xyxy[i].tolist()
+        conf   = round(float(boxes.conf[i]), 4)
+        xyxy   = boxes.xyxy[i].tolist()
         all_detections.append({
             "class_id":    cls_id,
             "class_name":  results.names.get(cls_id, "UNKNOWN"),
@@ -92,9 +106,9 @@ def run_inference_on_image(image_bytes: bytes) -> dict:
             "y2": round(xyxy[3], 1),
         })
 
-    # Annotated image (ultralytics draws boxes, labels, confidences)
-    annotated_np = results.plot()  # BGR numpy array
-    _, buf = cv2.imencode(".jpg", annotated_np, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    # Annotated image
+    annotated_np = results.plot()  # BGR
+    _, buf = cv2.imencode(".jpg", annotated_np, [cv2.IMWRITE_JPEG_QUALITY, 92])
     annotated_bytes = buf.tobytes()
 
     if not all_detections:
@@ -107,26 +121,99 @@ def run_inference_on_image(image_bytes: bytes) -> dict:
             "processing_time_ms": elapsed_ms,
         }
 
-    # Best = highest confidence
     best_raw = max(all_detections, key=lambda d: d["confidence"])
-    damage_type = _map_class(best_raw["class_id"], results.names)
     best = {
         "confidence":     best_raw["confidence"],
         "class_id":       best_raw["class_id"],
         "class_name_raw": best_raw["class_name"],
-        "damage_type":    damage_type,
+        "damage_type":    _map_class(best_raw["class_id"], results.names),
         "severity":       _severity(best_raw["confidence"]),
         "bbox": [best_raw["x1"], best_raw["y1"], best_raw["x2"], best_raw["y2"]],
     }
 
     return {
-        "detected":              best_raw["confidence"] >= CONFIDENCE_THRESHOLD,
+        "detected":              True,
         "detection_count":       len(all_detections),
         "best":                  best,
         "all_detections":        all_detections,
         "annotated_image_bytes": annotated_bytes,
-        "processing_time_ms":   elapsed_ms,
+        "processing_time_ms":    elapsed_ms,
     }
+
+
+def annotate_video(video_bytes: bytes, fps_sample: float = 1.0) -> bytes:
+    """
+    Produce an annotated copy of the video with bounding boxes drawn on frames
+    where damage is detected. Model runs at fps_sample (default 1fps) for
+    efficiency; all other frames are written through unannotated.
+    Returns MP4 bytes of the annotated video.
+    """
+    import tempfile, os
+    cap    = None
+    writer = None
+    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp_in:
+        tmp_in.write(video_bytes)
+        tmp_in_path = tmp_in.name
+    tmp_out_path = tmp_in_path + "_ann.mp4"
+    try:
+        cap = cv2.VideoCapture(tmp_in_path)
+        if not cap.isOpened():
+            raise RuntimeError(f"cv2.VideoCapture failed to open video ({len(video_bytes)} bytes)")
+
+        vid_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        width   = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height  = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if width == 0 or height == 0:
+            raise RuntimeError(f"Video has invalid dimensions {width}x{height}")
+
+        # Try codecs in descending preference; mp4v is widely available on Linux.
+        writer = None
+        for fourcc_str in ("avc1", "mp4v", "XVID"):
+            fourcc = cv2.VideoWriter_fourcc(*fourcc_str)
+            w = cv2.VideoWriter(tmp_out_path, fourcc, vid_fps, (width, height))
+            if w.isOpened():
+                writer = w
+                logger.info("annotate_video: using codec %s (%dx%d @ %.1ffps)", fourcc_str, width, height, vid_fps)
+                break
+            w.release()
+        if writer is None:
+            raise RuntimeError("No usable VideoWriter codec found (tried avc1, mp4v, XVID)")
+
+        interval  = max(1, int(vid_fps / fps_sample))
+        frame_idx = 0
+        while cap.isOpened():
+            ret, frame = cap.read()
+            if not ret:
+                break
+            if frame_idx % interval == 0:
+                # Pass the raw BGR numpy array — no JPEG encode/decode loss.
+                r = _infer_on_frame(frame)
+                if r["detected"]:
+                    ann = cv2.imdecode(
+                        np.frombuffer(r["annotated_image_bytes"], np.uint8),
+                        cv2.IMREAD_COLOR,
+                    )
+                    writer.write(ann)
+                else:
+                    writer.write(frame)
+            else:
+                writer.write(frame)
+            frame_idx += 1
+
+        cap.release();    cap    = None
+        writer.release(); writer = None
+
+        out_size = os.path.getsize(tmp_out_path)
+        if out_size == 0:
+            raise RuntimeError("VideoWriter produced an empty output file — codec wrote nothing")
+
+        with open(tmp_out_path, "rb") as f:
+            return f.read()
+    finally:
+        if cap    is not None: cap.release()
+        if writer is not None: writer.release()
+        if os.path.exists(tmp_in_path):  os.unlink(tmp_in_path)
+        if os.path.exists(tmp_out_path): os.unlink(tmp_out_path)
 
 
 def extract_video_frames(video_bytes: bytes, fps_sample: float = 1.0) -> list[bytes]:
@@ -149,7 +236,7 @@ def extract_video_frames(video_bytes: bytes, fps_sample: float = 1.0) -> list[by
             if not ret:
                 break
             if i % interval == 0:
-                _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
                 frames.append(buf.tobytes())
             i += 1
         cap.release()

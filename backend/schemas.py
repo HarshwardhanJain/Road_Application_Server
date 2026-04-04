@@ -40,15 +40,23 @@ class UpdateProfileIn(BaseModel):
 
 # ── Detection results ─────────────────────────────────────────────────────────
 
+class DamageTypeBreakdown(BaseModel):
+    damage_type: str
+    count: int           # unique instances of this damage type (dedup-based)
+    avg_confidence: float
+
 class DetectionResultOut(BaseModel):
     detected: bool
     detection_count: int
-    best_confidence: float | None
-    best_damage_type: str | None
-    severity: str | None
+    avg_confidence: float | None = None              # mean confidence across all instances
+    damage_breakdown: list[DamageTypeBreakdown] | None = None   # per-type summary
+    # kept for backward-compat (complaints still use these single-best fields)
+    best_confidence: float | None = None
+    best_damage_type: str | None = None
+    severity: str | None = None
     bbox: list[float] | None = None
-    annotated_image_url: str | None = None   # signed URL, generated at API response time
-    all_detections: list[dict[str, Any]] | None = None  # parsed from JSON column
+    annotated_image_url: str | None = None
+    all_detections: list[dict[str, Any]] | None = None
     frames_processed: int | None = None
     processing_time_ms: int | None = None
     detected_at: int | None = None           # epoch ms

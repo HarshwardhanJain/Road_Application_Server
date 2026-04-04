@@ -24,7 +24,7 @@ from models import AccountDeletionRequest, Complaint, DetectionResult, Survey, U
 from schemas import (
     AccountDeletionRequestIn, AdminComplaintOut, AdminDeletionRequestOut,
     AdminSurveyOut, AdminUserOut, BanUserIn, ChunkOut,
-    ComplaintDetailOut, ComplaintListItem, DetectionResultOut,
+    ComplaintDetailOut, ComplaintListItem, DamageTypeBreakdown, DetectionResultOut,
     MessageOut, MeOut, RegisterIn, RegisterOut, LoginIn, TokenOut,
     SurveyDetailOut, SurveyIn, SurveyListItem, UpdateComplaintStatusIn,
     UpdateProfileIn, WarnUserIn,
@@ -33,7 +33,7 @@ from settings import settings
 from storage import (
     COMPLAINT_BUCKET, DETECTION_BUCKET, SURVEY_BUCKET, SURVEY_GPS_BUCKET,
     delete_file, download_survey_gps, get_signed_url,
-    list_survey_files, list_survey_gps_files,
+    list_analyzed_video_files, list_survey_files, list_survey_gps_files,
     upload_complaint_photo, upload_survey_gps, upload_survey_video,
 )
 from typing import List
@@ -291,15 +291,40 @@ def _get_detection_out(db: Session, source_type: str, source_id: str) -> Detecti
             annotated_url = get_signed_url(DETECTION_BUCKET, r.annotated_image_path, expires_in=3600)
         except Exception:
             annotated_url = None
+
+    # Build per-damage-type breakdown from the deduplicated detections list
+    all_dets = _json.loads(r.all_detections_json) if r.all_detections_json else []
+    damage_breakdown = None
+    avg_confidence   = None
+    if all_dets:
+        by_type: dict[str, list[float]] = {}
+        for d in all_dets:
+            dt   = d.get("damage_type") or d.get("class_name", "UNKNOWN")
+            conf = float(d.get("confidence", 0.0))
+            by_type.setdefault(dt, []).append(conf)
+        # Sort by count descending so the most common damage appears first
+        damage_breakdown = [
+            DamageTypeBreakdown(
+                damage_type=dt,
+                count=len(confs),
+                avg_confidence=round(sum(confs) / len(confs), 4),
+            )
+            for dt, confs in sorted(by_type.items(), key=lambda x: -len(x[1]))
+        ]
+        all_confs    = [float(d.get("confidence", 0.0)) for d in all_dets]
+        avg_confidence = round(sum(all_confs) / len(all_confs), 4)
+
     return DetectionResultOut(
         detected=r.detected,
         detection_count=r.detection_count,
+        avg_confidence=avg_confidence,
+        damage_breakdown=damage_breakdown,
         best_confidence=r.best_confidence,
         best_damage_type=r.best_damage_type,
         severity=r.severity,
         bbox=[r.bbox_x1, r.bbox_y1, r.bbox_x2, r.bbox_y2] if r.bbox_x1 is not None else None,
         annotated_image_url=annotated_url,
-        all_detections=_json.loads(r.all_detections_json) if r.all_detections_json else None,
+        all_detections=all_dets or None,
         frames_processed=r.frames_processed,
         processing_time_ms=r.processing_time_ms,
         detected_at=int(r.detected_at.timestamp() * 1000) if r.detected_at else None,
@@ -592,7 +617,7 @@ def delete_survey(survey_id: str, current: User = Depends(get_current_user), db:
             delete_file(SURVEY_GPS_BUCKET, path)
         except Exception as e:
             logger.warning("Could not delete GPS file %s: %s", path, e)
-    # Delete detection result and its annotated image
+    # Delete detection result, best-frame image, and all annotated videos
     det = (db.query(DetectionResult)
            .filter(DetectionResult.source_type == "SURVEY", DetectionResult.source_id == survey_id)
            .first())
@@ -603,6 +628,15 @@ def delete_survey(survey_id: str, current: User = Depends(get_current_user), db:
             except Exception:
                 pass
         db.delete(det)
+    # Delete annotated videos uploaded by the AI pipeline (surveys/{survey_id}/annotated_*.mp4)
+    try:
+        for path in list_analyzed_video_files(survey_id):
+            try:
+                delete_file(DETECTION_BUCKET, path)
+            except Exception as e:
+                logger.warning("Could not delete analyzed video %s: %s", path, e)
+    except Exception as e:
+        logger.warning("Could not list analyzed videos for survey %s: %s", survey_id, e)
     db.delete(survey)
     db.commit()
     return {"message": "Survey deleted successfully"}
@@ -641,6 +675,32 @@ def get_survey_video_urls(
     paths = list_survey_files(survey.user_id, survey_id)
     urls = [get_signed_url(SURVEY_BUCKET, p) for p in paths]
     return {"urls": urls}
+
+@app.get("/surveys/{survey_id}/analyzed-video-urls")
+def get_survey_analyzed_video_urls(
+    survey_id: str,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Return signed URLs for the AI-annotated video outputs for each chunk of a survey."""
+    survey = db.get(Survey, survey_id)
+    if not survey:
+        raise HTTPException(404, "Survey not found")
+    if current.role not in ("admin", "super_admin") and survey.user_id != current.id:
+        raise HTTPException(403, "Access denied")
+    try:
+        paths = list_analyzed_video_files(survey_id)
+    except RuntimeError as exc:
+        logging.getLogger(__name__).error("analyzed-video-urls listing failed: %s", exc)
+        raise HTTPException(500, f"Storage listing failed: {exc}")
+    urls = []
+    for p in paths:
+        try:
+            urls.append(get_signed_url(DETECTION_BUCKET, p))
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Could not sign URL for %s: %s", p, exc)
+    return {"urls": urls}
+
 
 @app.post("/surveys/{survey_id}/chunks", response_model=ChunkOut, status_code=201)
 async def upload_chunk(

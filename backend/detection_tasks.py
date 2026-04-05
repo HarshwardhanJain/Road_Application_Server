@@ -69,6 +69,9 @@ def _detect_complaint(complaint_id: str) -> None:
 
         logger.info("Starting detection for complaint %s (path=%s)", complaint_id, c.media_path)
 
+        c.status = "IN_REVIEW"
+        db.commit()
+
         # Download original image from Supabase
         image_bytes = _client.storage.from_(COMPLAINT_BUCKET).download(c.media_path)
 

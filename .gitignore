@@ -1,3 +1,4 @@
 backend/__pycache__
 backend/.env
-detection_model.pt
+detection_model_v1.pt
+detection_model_v2.pt

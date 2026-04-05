@@ -17,9 +17,9 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-MODEL_PATH = Path(__file__).parent.parent / "detection_model.pt"
-CONFIDENCE_THRESHOLD = 0.20
-IOU_THRESHOLD        = 0.50  # NMS IoU threshold — boxes overlapping > 50% are suppressed
+MODEL_PATH = Path(__file__).parent.parent / "detection_model_v2.pt"
+CONFIDENCE_THRESHOLD = 0.60
+IOU_THRESHOLD        = 0.95  # NMS IoU threshold — boxes overlapping > 95% are suppressed
 INFERENCE_IMGSZ      = 1280  # larger than the default 640 — better for thin cracks / small damage
 
 _model  = None   # ultralytics YOLO singleton — set once at startup

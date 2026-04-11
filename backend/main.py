@@ -43,7 +43,7 @@ from typing import List
 async def lifespan(app: FastAPI):
     """Load ML model at startup in a thread (non-blocking)."""
     import asyncio
-    logging.getLogger("startup").info("Loading YOLOv11x model — this may take a few seconds...")
+    logging.getLogger("startup").info("Loading AI model — this may take a few seconds...")
     await asyncio.get_event_loop().run_in_executor(None, load_model)
     status_msg = "✓ Model loaded and ready" if is_model_loaded() else "✗ Model failed to load — check model path"
     logging.getLogger("startup").info(status_msg)

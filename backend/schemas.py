@@ -44,6 +44,8 @@ class DamageTypeBreakdown(BaseModel):
     damage_type: str
     count: int           # unique instances of this damage type (dedup-based)
     avg_confidence: float
+    # Proximity severity: max across all instances of this type (2 m radius rule)
+    proximity_severity: str | None = None
 
 class DetectionResultOut(BaseModel):
     detected: bool
@@ -54,6 +56,8 @@ class DetectionResultOut(BaseModel):
     best_confidence: float | None = None
     best_damage_type: str | None = None
     severity: str | None = None
+    # Proximity severity: count of complaints + survey damages within 2 m radius
+    proximity_severity: str | None = None
     bbox: list[float] | None = None
     annotated_image_url: str | None = None
     all_detections: list[dict[str, Any]] | None = None

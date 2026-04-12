@@ -129,7 +129,10 @@ def delete_file(bucket: str, path: str) -> None:
 
 
 def download_survey_gps(user_id: str, survey_id: str) -> list:
-    """Download and parse all GPS JSON files for a survey from the GPS bucket."""
+    """Download and parse all GPS JSON files for a survey from the GPS bucket.
+    Points are sorted by timestamp so multi-chunk surveys draw a continuous track
+    regardless of the order Supabase returns the files (alphabetical by UUID, not chronological).
+    """
     import json
     prefix = f"{user_id}/{survey_id}"
     try:
@@ -142,6 +145,6 @@ def download_survey_gps(user_id: str, survey_id: str) -> list:
                 data = _client.storage.from_(SURVEY_GPS_BUCKET).download(path)
                 pts = json.loads(data)
                 points.extend(pts)
-        return points
+        return sorted(points, key=lambda p: p.get("timestamp", 0))
     except Exception:
         return []

@@ -22,6 +22,32 @@ def _count_to_severity(count: int) -> str:
     if count >= 2: return "MEDIUM"
     return "LOW"
 
+_SEVERITY_RANK = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+
+def _build_event_points(db) -> list[tuple[float, float]]:
+    """
+    Collect all GPS-tagged event coordinates used for proximity severity computation.
+    Includes every complaint with coordinates + every SurveyDamageInstance with coordinates.
+    Pre-fetch once per request and pass into helpers to avoid repeated full-table scans.
+    """
+    points: list[tuple[float, float]] = []
+    for c in db.query(Complaint).filter(
+        Complaint.latitude.isnot(None), Complaint.longitude.isnot(None)
+    ).all():
+        points.append((float(c.latitude), float(c.longitude)))
+    for inst in db.query(SurveyDamageInstance).filter(
+        SurveyDamageInstance.lat.isnot(None), SurveyDamageInstance.lng.isnot(None)
+    ).all():
+        points.append((float(inst.lat), float(inst.lng)))
+    return points
+
+def _proximity_sev(lat: float, lng: float, event_points: list[tuple[float, float]]) -> str:
+    """Proximity severity for a single GPS point against a pre-built event pool."""
+    RADIUS_M = 2
+    count = sum(1 for (elat, elng) in event_points
+                if _haversine_m(lat, lng, elat, elng) <= RADIUS_M)
+    return _count_to_severity(count)
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s  %(levelname)-8s  %(name)s  %(message)s",
@@ -324,7 +350,12 @@ def delete_complaint(complaint_id: str, current: User = Depends(get_current_user
     db.commit()
     return {"message": "Complaint deleted successfully"}
 
-def _get_detection_out(db: Session, source_type: str, source_id: str) -> DetectionResultOut | None:
+def _get_detection_out(
+    db: Session,
+    source_type: str,
+    source_id: str,
+    event_points: list[tuple[float, float]] | None = None,
+) -> DetectionResultOut | None:
     """Fetch the latest detection result for a complaint or survey."""
     r = (
         db.query(DetectionResult)
@@ -345,9 +376,13 @@ def _get_detection_out(db: Session, source_type: str, source_id: str) -> Detecti
     damage_breakdown = None
     avg_confidence   = None
 
+    # Lazily build event_points if not passed in (only scans DB once per detail call)
+    pts = event_points if event_points is not None else _build_event_points(db)
+
     # For surveys: build the breakdown from deduplicated SurveyDamageInstance rows
     # so the counts reflect unique physical damages, not raw per-frame hits.
     # For complaints: raw detections are fine (single image, no cross-frame dedup needed).
+    proximity_severity = None
     if source_type == "SURVEY":
         instances = (
             db.query(SurveyDamageInstance)
@@ -355,35 +390,50 @@ def _get_detection_out(db: Session, source_type: str, source_id: str) -> Detecti
             .all()
         )
         if instances:
-            by_type: dict[str, list[float]] = {}
+            # Group instances by damage type; compute per-type proximity severity (max across instances)
+            by_type: dict[str, list] = {}
             for inst in instances:
-                by_type.setdefault(inst.damage_type, []).append(inst.best_confidence)
-            damage_breakdown = [
-                DamageTypeBreakdown(
+                by_type.setdefault(inst.damage_type, []).append(inst)
+            damage_breakdown = []
+            for dt, insts in sorted(by_type.items(), key=lambda x: -len(x[1])):
+                confs = [i.best_confidence for i in insts]
+                # Max proximity severity across GPS-tagged instances of this damage type
+                type_prox = None
+                for inst in insts:
+                    if inst.lat is not None and inst.lng is not None:
+                        ps = _proximity_sev(float(inst.lat), float(inst.lng), pts)
+                        if type_prox is None or _SEVERITY_RANK[ps] > _SEVERITY_RANK[type_prox]:
+                            type_prox = ps
+                damage_breakdown.append(DamageTypeBreakdown(
                     damage_type=dt,
                     count=len(confs),
                     avg_confidence=round(sum(confs) / len(confs), 4),
-                )
-                for dt, confs in sorted(by_type.items(), key=lambda x: -len(x[1]))
-            ]
-            all_confs = [inst.best_confidence for inst in instances]
+                    proximity_severity=type_prox,
+                ))
+            all_confs = [i.best_confidence for i in instances]
             avg_confidence = round(sum(all_confs) / len(all_confs), 4)
     elif all_dets:
-        by_type = {}
+        by_type_raw: dict[str, list[float]] = {}
         for d in all_dets:
             dt   = d.get("damage_type") or d.get("class_name", "UNKNOWN")
             conf = float(d.get("confidence", 0.0))
-            by_type.setdefault(dt, []).append(conf)
+            by_type_raw.setdefault(dt, []).append(conf)
         damage_breakdown = [
             DamageTypeBreakdown(
                 damage_type=dt,
                 count=len(confs),
                 avg_confidence=round(sum(confs) / len(confs), 4),
             )
-            for dt, confs in sorted(by_type.items(), key=lambda x: -len(x[1]))
+            for dt, confs in sorted(by_type_raw.items(), key=lambda x: -len(x[1]))
         ]
         all_confs    = [float(d.get("confidence", 0.0)) for d in all_dets]
         avg_confidence = round(sum(all_confs) / len(all_confs), 4)
+
+    # Complaint proximity severity: based on GPS of the complaint itself
+    if source_type == "COMPLAINT":
+        c = db.get(Complaint, source_id)
+        if c and c.latitude is not None and c.longitude is not None:
+            proximity_severity = _proximity_sev(float(c.latitude), float(c.longitude), pts)
 
     return DetectionResultOut(
         detected=r.detected,
@@ -393,6 +443,7 @@ def _get_detection_out(db: Session, source_type: str, source_id: str) -> Detecti
         best_confidence=r.best_confidence,
         best_damage_type=r.best_damage_type,
         severity=r.severity,
+        proximity_severity=proximity_severity,
         bbox=[r.bbox_x1, r.bbox_y1, r.bbox_x2, r.bbox_y2] if r.bbox_x1 is not None else None,
         annotated_image_url=annotated_url,
         all_detections=all_dets or None,
@@ -428,8 +479,9 @@ def _complaint_detail_out(c: Complaint, submitted_by: str, db: Session) -> dict:
 
 @app.get("/admin/complaints", response_model=List[AdminComplaintOut])
 def admin_list_complaints(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    pts = _build_event_points(db)
     complaints = db.query(Complaint).all()
-    return [_admin_complaint_out(c, db) for c in complaints]
+    return [_admin_complaint_out(c, db, pts) for c in complaints]
 
 @app.post("/admin/complaints/{complaint_id}/run-detection", response_model=MessageOut)
 def admin_run_complaint_detection(
@@ -468,7 +520,7 @@ def admin_update_complaint_status(
     db.commit()
     return {"message": "Status updated"}
 
-def _admin_complaint_out(c: Complaint, db: Session) -> dict:
+def _admin_complaint_out(c: Complaint, db: Session, event_points=None) -> dict:
     user = db.get(User, c.user_id)
     media_url = None
     if c.media_path:
@@ -488,7 +540,7 @@ def _admin_complaint_out(c: Complaint, db: Session) -> dict:
         "longitude": c.longitude,
         "has_photo": c.media_path is not None,
         "media_url": media_url,
-        "detection": _get_detection_out(db, "COMPLAINT", c.id),
+        "detection": _get_detection_out(db, "COMPLAINT", c.id, event_points),
     }
 
 
@@ -496,6 +548,7 @@ def _admin_complaint_out(c: Complaint, db: Session) -> dict:
 
 @app.get("/admin/surveys", response_model=List[AdminSurveyOut])
 def admin_list_surveys(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    pts = _build_event_points(db)
     surveys = db.query(Survey).all()
     return [{
         "id": s.id,
@@ -505,7 +558,7 @@ def admin_list_surveys(admin: User = Depends(require_admin), db: Session = Depen
         "submitted_at": s.submitted_at,
         "status": s.status,
         "has_video": s.course_id is not None,
-        "detection": _get_detection_out(db, "SURVEY", s.id),
+        "detection": _get_detection_out(db, "SURVEY", s.id, pts),
     } for s in surveys]
 
 @app.patch("/admin/surveys/{survey_id}/status", response_model=MessageOut)
@@ -542,72 +595,58 @@ def admin_get_survey_gps_track(
 def admin_get_all_detections(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     """
     Return ALL GPS-tagged damage detections from every survey, with proximity-based severity.
-    Severity = count of any damage event (survey detections + complaints) within 2 m radius.
+    Reads from SurveyDamageInstance (one row per unique physical damage) so each dot on the
+    map corresponds to exactly one real damage — no per-frame duplicates.
+    Severity = count of any damage event (survey instances + complaints) within 2 m radius.
     """
     RADIUS_M = 2
 
     # ── Build the pool of all GPS event points used for proximity counting ───
     all_event_points: list[tuple[float, float]] = []
 
-    # Complaints that have GPS coordinates
+    # Complaints with GPS coordinates
     for c in db.query(Complaint).filter(
         Complaint.latitude.isnot(None), Complaint.longitude.isnot(None)
     ).all():
         all_event_points.append((float(c.latitude), float(c.longitude)))
 
-    # GPS-tagged detections — one (latest) DetectionResult per survey only
-    # Subquery picks the most-recent row id per source_id to avoid duplicates from re-runs
-    from sqlalchemy import func as _func
-    latest_ids = (
-        db.query(_func.max(DetectionResult.id))
-        .filter(DetectionResult.source_type == "SURVEY", DetectionResult.detected == True)
-        .group_by(DetectionResult.source_id)
-        .subquery()
-    )
-    survey_det_rows = (
-        db.query(DetectionResult)
-        .filter(DetectionResult.id.in_(latest_ids))
+    # Unique damage instances that have GPS coordinates
+    gps_instances = (
+        db.query(SurveyDamageInstance)
+        .filter(
+            SurveyDamageInstance.lat.isnot(None),
+            SurveyDamageInstance.lng.isnot(None),
+        )
         .all()
     )
+    for inst in gps_instances:
+        all_event_points.append((float(inst.lat), float(inst.lng)))
 
-    all_survey_det_points: list[dict] = []
+    # ── Build survey title lookup ─────────────────────────────────────────────
+    survey_ids = {inst.survey_id for inst in gps_instances}
     survey_titles: dict[str, str] = {}
+    for sid in survey_ids:
+        s = db.get(Survey, sid)
+        if s:
+            survey_titles[sid] = s.title
 
-    for row in survey_det_rows:
-        if not row.all_detections_json:
-            continue
-        # Skip orphaned DetectionResult rows whose survey was deleted
-        survey = db.get(Survey, row.source_id)
-        if not survey:
-            continue
-        survey_titles[survey.id] = survey.title
-        for d in _json.loads(row.all_detections_json):
-            lat, lng = d.get("lat"), d.get("lng")
-            if lat is not None and lng is not None:
-                all_event_points.append((float(lat), float(lng)))
-                all_survey_det_points.append({**d, "survey_id": row.source_id})
-
-    # ── For each detection compute proximity-based severity ──────────────────
+    # ── For each unique damage instance compute proximity-based severity ──────
     result = []
-    for d in all_survey_det_points:
-        try:
-            lat, lng = float(d["lat"]), float(d["lng"])
-        except (TypeError, ValueError):
-            continue
+    for inst in gps_instances:
+        lat, lng = float(inst.lat), float(inst.lng)
         nearby = sum(
             1 for (elat, elng) in all_event_points
             if _haversine_m(lat, lng, elat, elng) <= RADIUS_M
         )
-        survey_id = d.get("survey_id", "")
         result.append({
-            "damage_type":  d.get("damage_type") or d.get("class_name", "UNKNOWN"),
+            "damage_type":  inst.damage_type,
             "severity":     _count_to_severity(nearby),
             "event_count":  nearby,
-            "confidence":   float(d.get("confidence", 0.0)),
+            "confidence":   float(inst.best_confidence),
             "latitude":     lat,
             "longitude":    lng,
-            "survey_id":    survey_id,
-            "survey_title": survey_titles.get(survey_id, ""),
+            "survey_id":    inst.survey_id,
+            "survey_title": survey_titles.get(inst.survey_id, ""),
         })
 
     return {"detections": result}

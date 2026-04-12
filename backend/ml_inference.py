@@ -19,8 +19,8 @@ logger = logging.getLogger(__name__)
 
 MODEL_PATH = Path(__file__).parent.parent / "detection_model_v2.pt"
 CONFIDENCE_THRESHOLD = 0.60
-IOU_THRESHOLD        = 0.95  # NMS IoU threshold — boxes overlapping > 95% are suppressed
-INFERENCE_IMGSZ      = 1280  # larger than the default 640 — better for thin cracks / small damage
+IOU_THRESHOLD        = 0.50  # NMS IoU threshold — matches offline script; boxes overlapping > 50% suppressed
+INFERENCE_IMGSZ      = 640   # model's native training size; 1280 can reduce confidence on some images
 
 _model  = None   # ultralytics YOLO singleton — set once at startup
 _device = "cpu"  # "cuda" when a GPU is available, "cpu" otherwise
@@ -76,10 +76,9 @@ def _infer_on_frame(frame_bgr: np.ndarray) -> dict:
     """
     t0 = time.time()
 
-    # Ultralytics expects RGB; pass the numpy array directly — no re-encoding.
-    frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    # Pass BGR array directly — ultralytics handles BGR natively (same as cv2.imread output).
     results = _model(
-        frame_rgb,
+        frame_bgr,
         conf=CONFIDENCE_THRESHOLD,
         iou=IOU_THRESHOLD,
         imgsz=INFERENCE_IMGSZ,
@@ -95,7 +94,7 @@ def _infer_on_frame(frame_bgr: np.ndarray) -> dict:
     for i in range(len(boxes)):
         cls_id = int(boxes.cls[i])
         conf   = round(float(boxes.conf[i]), 4)
-        xyxy   = boxes.xyxy[i].tolist()
+        xyxy   = boxes.xyxy[i].tolist()   # coordinates are in ORIGINAL image space
         all_detections.append({
             "class_id":    cls_id,
             "class_name":  results.names.get(cls_id, "UNKNOWN"),
@@ -107,8 +106,22 @@ def _infer_on_frame(frame_bgr: np.ndarray) -> dict:
             "y2": round(xyxy[3], 1),
         })
 
-    # Annotated image
-    annotated_np = results.plot()  # BGR
+    # Draw annotations on the ORIGINAL resolution frame (not YOLO's resized inference copy).
+    # Scale text/line thickness proportionally so annotations look consistent at any resolution.
+    annotated_np = frame_bgr.copy()
+    h_orig, w_orig = frame_bgr.shape[:2]
+    scale = max(w_orig, h_orig) / 640.0   # relative to training imgsz
+    thickness  = max(1, round(2 * scale))
+    font_scale = max(0.4, 0.6 * scale)
+    for det in all_detections:
+        x1, y1, x2, y2 = int(det["x1"]), int(det["y1"]), int(det["x2"]), int(det["y2"])
+        label = f"{det['class_name']} {det['confidence']:.2f}"
+        cv2.rectangle(annotated_np, (x1, y1), (x2, y2), (0, 255, 0), thickness)
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+        cv2.rectangle(annotated_np, (x1, y1 - th - 10), (x1 + tw, y1), (0, 255, 0), -1)
+        cv2.putText(annotated_np, label, (x1, y1 - 5),
+                    cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 0, 0), thickness)
+
     _, buf = cv2.imencode(".jpg", annotated_np, [cv2.IMWRITE_JPEG_QUALITY, 92])
     annotated_bytes = buf.tobytes()
 

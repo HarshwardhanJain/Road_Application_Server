@@ -22,8 +22,10 @@ from storage import (
     COMPLAINT_BUCKET,
     DETECTION_BUCKET,
     SURVEY_BUCKET,
+    SURVEY_GPS_BUCKET,
     _client,
     list_survey_files,
+    list_survey_gps_files,
     upload_detection_image,
     upload_detection_video,
 )
@@ -178,10 +180,26 @@ def _detect_survey(survey_id: str) -> None:
             db.commit()
             return
 
+        # ── Step 1b: download GPS files, keyed by server chunk UUID ─────────
+        # GPS filenames: {chunk_uuid}_gps.json  (chunk_uuid = first 36 chars of video filename)
+        gps_by_chunk: dict[str, list[dict]] = {}
+        try:
+            for gps_path in list_survey_gps_files(s.user_id, survey_id):
+                gps_filename = gps_path.split("/")[-1]
+                if gps_filename.endswith("_gps.json"):
+                    chunk_uuid = gps_filename[: -len("_gps.json")]
+                    try:
+                        pts = json.loads(_client.storage.from_(SURVEY_GPS_BUCKET).download(gps_path))
+                        gps_by_chunk[chunk_uuid] = sorted(pts, key=lambda p: p.get("timestamp", 0))
+                        logger.info("  GPS for chunk %s: %d points", chunk_uuid, len(pts))
+                    except Exception:
+                        logger.exception("  Could not load GPS file %s", gps_path)
+        except Exception:
+            logger.exception("  Could not list GPS files for survey %s — detections will have no coordinates", survey_id)
+
         # ── Step 2: run model on every chunk ────────────────────────────────
         all_detections_agg = []
         best_overall       = None
-        best_annotated_bytes = None
         frame_count        = 0
         global_frame_idx   = 0
         _last_seen: dict[str, int] = {}
@@ -190,9 +208,14 @@ def _detect_survey(survey_id: str) -> None:
         for path, video_bytes in downloaded:
             logger.info("  Analysing chunk: %s", path)
 
+            # Server chunk UUID is always the first 36 chars of the filename (UUID4 format)
+            chunk_filename    = path.split("/")[-1]
+            server_chunk_uuid = chunk_filename[:36]
+            chunk_gps         = gps_by_chunk.get(server_chunk_uuid, [])
+            first_gps_ts      = chunk_gps[0]["timestamp"] if chunk_gps else None
+
             # Annotate the full video
             try:
-                chunk_filename = path.split("/")[-1]
                 base_name = chunk_filename
                 for ext in (".mov", ".avi", ".mkv", ".MP4", ".MOV", ".AVI"):
                     if base_name.endswith(ext):
@@ -218,7 +241,7 @@ def _detect_survey(survey_id: str) -> None:
                 continue
 
             for idx, frame_bytes in enumerate(frames):
-                frame_count    += 1
+                frame_count      += 1
                 global_frame_idx += 1
                 try:
                     r = run_inference_on_image(frame_bytes)
@@ -226,9 +249,20 @@ def _detect_survey(survey_id: str) -> None:
                     logger.exception("  Inference failed on frame %d of chunk %s", idx, path)
                     continue
 
+                # GPS correlation: fps_sample=1.0 → frame idx == seconds offset
+                gps_lat, gps_lng = None, None
+                if first_gps_ts and chunk_gps:
+                    estimated_ts = first_gps_ts + idx * 1000
+                    nearest = min(chunk_gps, key=lambda p: abs(p.get("timestamp", 0) - estimated_ts))
+                    gps_lat = nearest.get("lat")
+                    gps_lng = nearest.get("lng")
+
                 for d in r["all_detections"]:
-                    d["chunk"]     = path
-                    d["frame_idx"] = idx
+                    d["chunk"]           = path
+                    d["server_chunk_id"] = server_chunk_uuid
+                    d["frame_idx"]       = idx
+                    d["lat"]             = gps_lat
+                    d["lng"]             = gps_lng
                     dtype = d.get("damage_type", d["class_name"])
                     last  = _last_seen.get(dtype, -(DEDUP_FRAME_WINDOW + 1))
                     if global_frame_idx - last > DEDUP_FRAME_WINDOW:
@@ -237,26 +271,22 @@ def _detect_survey(survey_id: str) -> None:
 
                 if r["detected"] and r["best"]:
                     if best_overall is None or r["best"]["confidence"] > best_overall["confidence"]:
-                        best_overall         = r["best"]
-                        best_annotated_bytes = r["annotated_image_bytes"]
+                        best_overall = r["best"]
 
         # ── Step 3: upload annotated videos to detection-outputs bucket ──────
         for ann_path, ann_bytes in annotated_videos:
-            try:
-                upload_detection_video(ann_bytes, ann_path)
-                logger.info("  Uploaded annotated video: %s", ann_path)
-            except Exception:
-                logger.exception("  Could not upload annotated video %s", ann_path)
-
-        # Upload best annotated frame (non-fatal)
-        annotated_path = None
-        if best_annotated_bytes:
-            try:
-                annotated_path = f"surveys/{survey_id}_best_frame_annotated.jpg"
-                upload_detection_image(best_annotated_bytes, annotated_path)
-            except Exception:
-                logger.warning("Could not upload best-frame image for survey %s", survey_id)
-                annotated_path = None
+            uploaded = False
+            for attempt in range(2):  # retry once on connection reset
+                try:
+                    upload_detection_video(ann_bytes, ann_path)
+                    logger.info("  Uploaded annotated video: %s", ann_path)
+                    uploaded = True
+                    break
+                except Exception as e:
+                    if attempt == 0:
+                        logger.warning("  Annotated video upload attempt 1 failed (%s), retrying…", e)
+                    else:
+                        logger.exception("  Could not upload annotated video %s", ann_path)
 
         detected = best_overall is not None
         det = DetectionResult(
@@ -277,7 +307,7 @@ def _detect_survey(survey_id: str) -> None:
             bbox_x2=best_overall["bbox"][2] if best_overall else None,
             bbox_y2=best_overall["bbox"][3] if best_overall else None,
             all_detections_json=json.dumps(all_detections_agg),
-            annotated_image_path=annotated_path,
+            annotated_image_path=None,
         )
         db.add(det)
         s.status = "APPROVED" if detected else "REJECTED"

@@ -166,9 +166,11 @@ def annotate_video(video_bytes: bytes, fps_sample: float = 1.0) -> bytes:
         if width == 0 or height == 0:
             raise RuntimeError(f"Video has invalid dimensions {width}x{height}")
 
-        # Try codecs in descending preference; mp4v is widely available on Linux.
+        # Try codecs in descending preference.
+        # mp4v first — works everywhere without external DLLs.
+        # avc1 last — requires openh264 on Windows; fine on Linux.
         writer = None
-        for fourcc_str in ("avc1", "mp4v", "XVID"):
+        for fourcc_str in ("mp4v", "XVID", "avc1"):
             fourcc = cv2.VideoWriter_fourcc(*fourcc_str)
             w = cv2.VideoWriter(tmp_out_path, fourcc, vid_fps, (width, height))
             if w.isOpened():
@@ -177,7 +179,7 @@ def annotate_video(video_bytes: bytes, fps_sample: float = 1.0) -> bytes:
                 break
             w.release()
         if writer is None:
-            raise RuntimeError("No usable VideoWriter codec found (tried avc1, mp4v, XVID)")
+            raise RuntimeError("No usable VideoWriter codec found (tried mp4v, XVID, avc1)")
 
         interval  = max(1, int(vid_fps / fps_sample))
         frame_idx = 0

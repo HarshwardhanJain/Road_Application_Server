@@ -5,9 +5,9 @@ from settings import settings
 
 _client = create_client(settings.SUPABASE_URL, settings.SUPABASE_SERVICE_KEY)
 
-# Large video uploads can take well over 30 s — patch the storage client's
-# httpx timeout to 5 minutes so it doesn't fire a ReadTimeout mid-upload
-# (which also triggers an UnboundLocalError bug inside storage3's handler).
+# Large video uploads can take well over 30 s — extend the timeout to 5 minutes.
+# Only patch the timeout attribute; replacing the whole client would wipe out
+# the Supabase base URL and auth headers, breaking all storage calls.
 try:
     _client.storage._client.timeout = httpx.Timeout(300.0)
 except Exception:

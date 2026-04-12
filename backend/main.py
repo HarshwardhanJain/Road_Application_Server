@@ -4,6 +4,23 @@ import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
+from math import radians, cos, sin, asin, sqrt
+
+
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Straight-line distance in metres between two GPS coordinates."""
+    R = 6_371_000
+    lat1, lon1, lat2, lon2 = map(radians, [lat1, lon1, lat2, lon2])
+    dlat, dlon = lat2 - lat1, lon2 - lon1
+    a = sin(dlat / 2) ** 2 + cos(lat1) * cos(lat2) * sin(dlon / 2) ** 2
+    return 2 * R * asin(sqrt(min(a, 1.0)))
+
+
+def _count_to_severity(count: int) -> str:
+    if count >= 7: return "CRITICAL"
+    if count >= 4: return "HIGH"
+    if count >= 2: return "MEDIUM"
+    return "LOW"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -52,6 +69,34 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Road Damage API", lifespan=lifespan)
 Base.metadata.create_all(bind=engine)
+
+# ── Schema migrations (idempotent — safe to run on every restart) ─────────────
+# create_all() only creates new tables; it never alters existing ones.
+# Use ADD COLUMN IF NOT EXISTS for any column added after initial deploy.
+from sqlalchemy import text as _text, inspect as _inspect
+with next(get_db()) as _db:
+    _migrations = [
+        # detection_results: columns added for GPS-tagged detection dots
+        "ALTER TABLE detection_results ADD COLUMN IF NOT EXISTS all_detections_json TEXT",
+        "ALTER TABLE detection_results ADD COLUMN IF NOT EXISTS severity VARCHAR",
+        # users: ban/warn columns
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS ban_reason VARCHAR",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS ban_until BIGINT",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS warning_count INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS false_report_count INTEGER NOT NULL DEFAULT 0",
+        # surveys / complaints: GPS coordinates
+        "ALTER TABLE surveys ADD COLUMN IF NOT EXISTS latitude FLOAT",
+        "ALTER TABLE surveys ADD COLUMN IF NOT EXISTS longitude FLOAT",
+        "ALTER TABLE complaints ADD COLUMN IF NOT EXISTS latitude FLOAT",
+        "ALTER TABLE complaints ADD COLUMN IF NOT EXISTS longitude FLOAT",
+    ]
+    for stmt in _migrations:
+        try:
+            _db.execute(_text(stmt))
+        except Exception as _e:
+            logging.getLogger("migration").warning("Migration skipped (%s): %s", stmt[:60], _e)
+    _db.commit()
 
 # ── One-time data migration: rename legacy "user" role to "citizen" ────────────
 with next(get_db()) as _db:
@@ -467,6 +512,174 @@ def admin_get_survey_gps_track(
         "points": [{"lat": p["lat"], "lng": p["lng"]} for p in points if "lat" in p and "lng" in p]
     }
 
+@app.get("/admin/detections")
+def admin_get_all_detections(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """
+    Return ALL GPS-tagged damage detections from every survey, with proximity-based severity.
+    Severity = count of any damage event (survey detections + complaints) within 2 m radius.
+    """
+    RADIUS_M = 2
+
+    # ── Build the pool of all GPS event points used for proximity counting ───
+    all_event_points: list[tuple[float, float]] = []
+
+    # Complaints that have GPS coordinates
+    for c in db.query(Complaint).filter(
+        Complaint.latitude.isnot(None), Complaint.longitude.isnot(None)
+    ).all():
+        all_event_points.append((float(c.latitude), float(c.longitude)))
+
+    # GPS-tagged detections — one (latest) DetectionResult per survey only
+    # Subquery picks the most-recent row id per source_id to avoid duplicates from re-runs
+    from sqlalchemy import func as _func
+    latest_ids = (
+        db.query(_func.max(DetectionResult.id))
+        .filter(DetectionResult.source_type == "SURVEY", DetectionResult.detected == True)
+        .group_by(DetectionResult.source_id)
+        .subquery()
+    )
+    survey_det_rows = (
+        db.query(DetectionResult)
+        .filter(DetectionResult.id.in_(latest_ids))
+        .all()
+    )
+
+    all_survey_det_points: list[dict] = []
+    survey_titles: dict[str, str] = {}
+
+    for row in survey_det_rows:
+        if not row.all_detections_json:
+            continue
+        survey = db.get(Survey, row.source_id)
+        if survey:
+            survey_titles[survey.id] = survey.title
+        for d in _json.loads(row.all_detections_json):
+            lat, lng = d.get("lat"), d.get("lng")
+            if lat is not None and lng is not None:
+                all_event_points.append((float(lat), float(lng)))
+                all_survey_det_points.append({**d, "survey_id": row.source_id})
+
+    # ── For each detection compute proximity-based severity ──────────────────
+    result = []
+    for d in all_survey_det_points:
+        try:
+            lat, lng = float(d["lat"]), float(d["lng"])
+        except (TypeError, ValueError):
+            continue
+        nearby = sum(
+            1 for (elat, elng) in all_event_points
+            if _haversine_m(lat, lng, elat, elng) <= RADIUS_M
+        )
+        survey_id = d.get("survey_id", "")
+        result.append({
+            "damage_type":  d.get("damage_type") or d.get("class_name", "UNKNOWN"),
+            "severity":     _count_to_severity(nearby),
+            "event_count":  nearby,
+            "confidence":   float(d.get("confidence", 0.0)),
+            "latitude":     lat,
+            "longitude":    lng,
+            "survey_id":    survey_id,
+            "survey_title": survey_titles.get(survey_id, ""),
+        })
+
+    return {"detections": result}
+
+
+@app.post("/admin/surveys/{survey_id}/run-detection", response_model=MessageOut)
+def admin_run_survey_detection(
+    survey_id: str,
+    background_tasks: BackgroundTasks,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    """
+    Re-trigger AI detection for a survey whose videos are already on the server.
+    Use this for surveys processed before the GPS-tagging fix — no re-upload needed.
+    Deletes the old DetectionResult so a fresh GPS-tagged one is stored.
+    """
+    survey = db.get(Survey, survey_id)
+    if not survey:
+        raise HTTPException(404, "Survey not found")
+    if not survey.course_id:
+        raise HTTPException(400, "No video chunks uploaded yet — nothing to analyse")
+    old = (
+        db.query(DetectionResult)
+        .filter(DetectionResult.source_type == "SURVEY", DetectionResult.source_id == survey_id)
+        .first()
+    )
+    if old:
+        db.delete(old)
+    survey.status = "IN_REVIEW"
+    db.commit()
+    background_tasks.add_task(schedule_survey_detection, survey_id)
+    return {"message": "Detection re-queued"}
+
+
+@app.get("/admin/surveys/{survey_id}/gps-debug")
+def admin_gps_debug(survey_id: str, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """
+    Diagnostic: show what GPS files exist for a survey and how many points each has.
+    Also shows whether stored detections have GPS coordinates.
+    """
+    import storage as _storage_mod
+    survey = db.get(Survey, survey_id)
+    if not survey:
+        raise HTTPException(404, "Survey not found")
+
+    # List GPS files and sample each one
+    gps_files_info = []
+    try:
+        gps_paths = list_survey_gps_files(survey.user_id, survey_id)
+        if not gps_paths:
+            gps_files_info = [{"note": "No GPS files found in bucket for this survey"}]
+        for path in gps_paths:
+            try:
+                data = _storage_mod._client.storage.from_(SURVEY_GPS_BUCKET).download(path)
+                pts  = _json.loads(data)
+                gps_files_info.append({
+                    "path":        path,
+                    "point_count": len(pts),
+                    "first_ts":    pts[0].get("timestamp") if pts else None,
+                    "last_ts":     pts[-1].get("timestamp") if pts else None,
+                    "sample_pt":   pts[0] if pts else None,
+                })
+            except Exception as e:
+                gps_files_info.append({"path": path, "error": str(e)})
+    except Exception as e:
+        gps_files_info = [{"error": f"Bucket listing failed: {e}"}]
+
+    # Show latest stored detection result
+    det = (
+        db.query(DetectionResult)
+        .filter(DetectionResult.source_type == "SURVEY", DetectionResult.source_id == survey_id)
+        .order_by(DetectionResult.detected_at.desc())
+        .first()
+    )
+    det_summary = None
+    if det and det.all_detections_json:
+        dets         = _json.loads(det.all_detections_json)
+        with_gps     = sum(1 for d in dets if d.get("lat") is not None)
+        without_gps  = len(dets) - with_gps
+        det_summary  = {
+            "total":       len(dets),
+            "with_gps":    with_gps,
+            "without_gps": without_gps,
+            "sample":      dets[:3],
+        }
+    elif det:
+        det_summary = {"note": "DetectionResult row exists but all_detections_json is null/empty"}
+    else:
+        det_summary = {"note": "No DetectionResult row found for this survey"}
+
+    return {
+        "survey_id":    survey_id,
+        "survey_title": survey.title,
+        "status":       survey.status,
+        "gps_files":    gps_files_info,
+        "detections":   det_summary,
+    }
+
+
 @app.get("/admin/users", response_model=List[AdminUserOut])
 def admin_list_users(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     users = db.query(User).all()
@@ -700,6 +913,52 @@ def get_survey_analyzed_video_urls(
         except Exception as exc:
             logging.getLogger(__name__).warning("Could not sign URL for %s: %s", p, exc)
     return {"urls": urls}
+
+
+@app.get("/surveys/{survey_id}/detections")
+def get_survey_detections(
+    survey_id: str,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Return GPS-tagged damage detections for a completed survey.
+    Each item includes damage_type, severity, confidence, lat, lng,
+    server_chunk_id (to match back to a local VideoChunk), and frame_idx.
+    Only items with valid GPS coordinates are returned.
+    """
+    survey = db.get(Survey, survey_id)
+    if not survey:
+        raise HTTPException(404, "Survey not found")
+    if current.role not in ("admin", "super_admin") and survey.user_id != current.id:
+        raise HTTPException(403, "Access denied")
+
+    det = (
+        db.query(DetectionResult)
+        .filter(DetectionResult.source_type == "SURVEY", DetectionResult.source_id == survey_id)
+        .order_by(DetectionResult.detected_at.desc())
+        .first()
+    )
+    if not det or not det.all_detections_json:
+        return {"survey_id": survey_id, "detections": []}
+
+    all_dets = _json.loads(det.all_detections_json)
+    result = []
+    for d in all_dets:
+        lat = d.get("lat")
+        lng = d.get("lng")
+        if lat is None or lng is None:
+            continue
+        result.append({
+            "damage_type":     d.get("damage_type") or d.get("class_name", "UNKNOWN"),
+            "severity":        d.get("severity"),
+            "confidence":      float(d.get("confidence", 0.0)),
+            "latitude":        float(lat),
+            "longitude":       float(lng),
+            "server_chunk_id": d.get("server_chunk_id"),
+            "frame_idx":       d.get("frame_idx", 0),
+        })
+    return {"survey_id": survey_id, "detections": result}
 
 
 @app.post("/surveys/{survey_id}/chunks", response_model=ChunkOut, status_code=201)

@@ -8,16 +8,18 @@ schedules jobs; the executor serialises them.
 
 import json
 import logging
+import math
+import uuid as _uuid_mod
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 
 from database import SessionLocal
 from ml_inference import (
-    annotate_video,
-    extract_video_frames,
     is_model_loaded,
+    process_video,
     run_inference_on_image,
 )
-from models import Complaint, DetectionResult, Survey
+from models import Complaint, DetectionResult, Survey, SurveyDamageInstance
 from storage import (
     COMPLAINT_BUCKET,
     DETECTION_BUCKET,
@@ -35,10 +37,108 @@ logger = logging.getLogger(__name__)
 # max_workers=1 → inference jobs run serially; no concurrent model calls.
 _executor = ThreadPoolExecutor(max_workers=1)
 
-# Frames within this window that share the same damage type are treated as the
-# same physical damage (the car is still passing over it). At fps_sample=1.0
-# this equals seconds of suppression — 5 s ≈ 40–70 m of road at typical speed.
-DEDUP_FRAME_WINDOW = 5
+# ---------------------------------------------------------------------------
+# Damage instance tracker
+# ---------------------------------------------------------------------------
+# Two detections are treated as the same physical damage if they share the
+# same damage_type AND either:
+#   (a) GPS available → centres are within GPS_MATCH_METERS of each other
+#   (b) GPS unavailable → they appear within FRAME_MATCH_WINDOW consecutive frames
+#
+# Within a single frame, multiple boxes of the same type are always separate
+# instances (e.g. two distinct potholes visible at the same moment).
+
+GPS_MATCH_METERS   = 15   # ~one car length of tolerance
+FRAME_MATCH_WINDOW = 15   # fallback: 15 s at fps_sample=1.0 ≈ 100–180 m
+
+
+def _haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Straight-line distance in metres between two GPS coordinates."""
+    R = 6_371_000.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlam = math.radians(lng2 - lng1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlam / 2) ** 2
+    return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+@dataclass
+class _DamageTrack:
+    id:               str
+    damage_type:      str
+    best_confidence:  float
+    lat:              float | None
+    lng:              float | None
+    first_seen_frame: int
+    last_seen_frame:  int
+    frame_count:      int
+    chunk_id:         str | None
+    bbox:             list   # [x1, y1, x2, y2] of the highest-confidence frame
+
+    def matches(self, damage_type: str, lat, lng, frame_idx: int) -> bool:
+        if self.damage_type != damage_type:
+            return False
+        # Two detections in the SAME frame are always distinct physical damages.
+        if self.last_seen_frame == frame_idx:
+            return False
+        # GPS-based match (most reliable for a moving camera).
+        if (lat is not None and lng is not None
+                and self.lat is not None and self.lng is not None):
+            return _haversine_m(self.lat, self.lng, lat, lng) < GPS_MATCH_METERS
+        # Frame-window fallback when GPS is missing.
+        return (frame_idx - self.last_seen_frame) <= FRAME_MATCH_WINDOW
+
+    def update(self, confidence: float, lat, lng, frame_idx: int, bbox: list) -> None:
+        self.last_seen_frame = frame_idx
+        self.frame_count += 1
+        if confidence > self.best_confidence:
+            self.best_confidence = confidence
+            self.bbox = bbox
+            if lat is not None:
+                self.lat = lat
+            if lng is not None:
+                self.lng = lng
+
+
+class DamageTracker:
+    """Assigns a stable UUID to each unique physical damage across all frames."""
+
+    def __init__(self) -> None:
+        self._tracks: list[_DamageTrack] = []
+
+    def add_or_update(
+        self,
+        damage_type: str,
+        confidence: float,
+        lat,
+        lng,
+        frame_idx: int,
+        chunk_id: str | None,
+        bbox: list,
+    ) -> str:
+        """Return the instance UUID for this detection (existing or newly created)."""
+        for track in self._tracks:
+            if track.matches(damage_type, lat, lng, frame_idx):
+                track.update(confidence, lat, lng, frame_idx, bbox)
+                return track.id
+        # No match → new physical damage instance.
+        t = _DamageTrack(
+            id=str(_uuid_mod.uuid4()),
+            damage_type=damage_type,
+            best_confidence=confidence,
+            lat=lat,
+            lng=lng,
+            first_seen_frame=frame_idx,
+            last_seen_frame=frame_idx,
+            frame_count=1,
+            chunk_id=chunk_id,
+            bbox=bbox,
+        )
+        self._tracks.append(t)
+        return t.id
+
+    def instances(self) -> list[_DamageTrack]:
+        return self._tracks
 
 
 # ---------------------------------------------------------------------------
@@ -198,80 +298,86 @@ def _detect_survey(survey_id: str) -> None:
             logger.exception("  Could not list GPS files for survey %s — detections will have no coordinates", survey_id)
 
         # ── Step 2: run model on every chunk ────────────────────────────────
-        all_detections_agg = []
+        all_detections_agg = []   # ALL raw detections, each tagged with instance_id
         best_overall       = None
         frame_count        = 0
         global_frame_idx   = 0
-        _last_seen: dict[str, int] = {}
+        tracker            = DamageTracker()
         annotated_videos: list[tuple[str, bytes]] = []  # (upload_path, annotated_bytes)
+
+        # FRAME_STEP mirrors the offline Single_Video_Prediction.py script.
+        # Every 3rd frame is inferred; the rest are written through unannotated.
+        # GPS timestamp correlation: frame_idx / vid_fps ≈ seconds into the chunk.
+        FRAME_STEP = 1
 
         for path, video_bytes in downloaded:
             logger.info("  Analysing chunk: %s", path)
 
-            # Server chunk UUID is always the first 36 chars of the filename (UUID4 format)
             chunk_filename    = path.split("/")[-1]
             server_chunk_uuid = chunk_filename[:36]
             chunk_gps         = gps_by_chunk.get(server_chunk_uuid, [])
             first_gps_ts      = chunk_gps[0]["timestamp"] if chunk_gps else None
 
-            # Annotate the full video
-            try:
-                base_name = chunk_filename
-                for ext in (".mov", ".avi", ".mkv", ".MP4", ".MOV", ".AVI"):
-                    if base_name.endswith(ext):
-                        base_name = base_name[: -len(ext)] + ".mp4"
-                        break
-                if not base_name.endswith(".mp4"):
-                    base_name += ".mp4"
-                ann_bytes = annotate_video(video_bytes)
-                annotated_videos.append((f"surveys/{survey_id}/annotated_{base_name}", ann_bytes))
-                logger.info("  Annotated video ready: %d bytes", len(ann_bytes))
-            except Exception:
-                logger.exception("  Could not annotate chunk %s", path)
+            base_name = chunk_filename
+            for ext in (".mov", ".avi", ".mkv", ".MP4", ".MOV", ".AVI"):
+                if base_name.endswith(ext):
+                    base_name = base_name[: -len(ext)] + ".mp4"
+                    break
+            if not base_name.endswith(".mp4"):
+                base_name += ".mp4"
 
-            # Extract frames and run inference for damage aggregation
+            # Single pass: annotate video + collect per-frame detections together
             try:
-                frames = extract_video_frames(video_bytes, fps_sample=1.0)
+                ann_bytes, frame_detections = process_video(video_bytes, frame_step=FRAME_STEP)
             except Exception:
-                logger.exception("  Could not extract frames from chunk %s — skipping inference", path)
+                logger.exception("  Could not process chunk %s — skipping", path)
                 continue
 
-            if not frames:
-                logger.warning("  No frames extracted from chunk %s", path)
-                continue
+            annotated_videos.append((f"surveys/{survey_id}/annotated_{base_name}", ann_bytes))
+            logger.info("  Processed chunk: %d inferred frames, annotated video %d bytes",
+                        len(frame_detections), len(ann_bytes))
 
-            for idx, frame_bytes in enumerate(frames):
+            for frame_idx, detections in frame_detections:
                 frame_count      += 1
                 global_frame_idx += 1
-                try:
-                    r = run_inference_on_image(frame_bytes)
-                except Exception:
-                    logger.exception("  Inference failed on frame %d of chunk %s", idx, path)
-                    continue
 
-                # GPS correlation: fps_sample=1.0 → frame idx == seconds offset
+                # GPS correlation: frame_idx / 30fps ≈ seconds offset into chunk
                 gps_lat, gps_lng = None, None
                 if first_gps_ts and chunk_gps:
-                    estimated_ts = first_gps_ts + idx * 1000
+                    estimated_ts = first_gps_ts + int((frame_idx / 30.0) * 1000)
                     nearest = min(chunk_gps, key=lambda p: abs(p.get("timestamp", 0) - estimated_ts))
                     gps_lat = nearest.get("lat")
                     gps_lng = nearest.get("lng")
 
-                for d in r["all_detections"]:
+                for d in detections:
+                    bbox = [d["x1"], d["y1"], d["x2"], d["y2"]]
+                    instance_id = tracker.add_or_update(
+                        damage_type=d.get("damage_type", d["class_name"]),
+                        confidence=d["confidence"],
+                        lat=gps_lat,
+                        lng=gps_lng,
+                        frame_idx=global_frame_idx,
+                        chunk_id=server_chunk_uuid,
+                        bbox=bbox,
+                    )
+                    d["instance_id"]     = instance_id
                     d["chunk"]           = path
                     d["server_chunk_id"] = server_chunk_uuid
-                    d["frame_idx"]       = idx
+                    d["frame_idx"]       = frame_idx
                     d["lat"]             = gps_lat
                     d["lng"]             = gps_lng
-                    dtype = d.get("damage_type", d["class_name"])
-                    last  = _last_seen.get(dtype, -(DEDUP_FRAME_WINDOW + 1))
-                    if global_frame_idx - last > DEDUP_FRAME_WINDOW:
-                        all_detections_agg.append(d)
-                        _last_seen[dtype] = global_frame_idx
+                    all_detections_agg.append(d)
 
-                if r["detected"] and r["best"]:
-                    if best_overall is None or r["best"]["confidence"] > best_overall["confidence"]:
-                        best_overall = r["best"]
+                    best_conf = d["confidence"]
+                    if best_overall is None or best_conf > best_overall["confidence"]:
+                        best_overall = {
+                            "confidence":     best_conf,
+                            "class_id":       d["class_id"],
+                            "class_name_raw": d["class_name"],
+                            "damage_type":    d.get("damage_type", d["class_name"]),
+                            "severity":       d.get("severity"),
+                            "bbox":           bbox,
+                        }
 
         # ── Step 3: upload annotated videos to detection-outputs bucket ──────
         for ann_path, ann_bytes in annotated_videos:
@@ -288,6 +394,7 @@ def _detect_survey(survey_id: str) -> None:
                     else:
                         logger.exception("  Could not upload annotated video %s", ann_path)
 
+        unique_instances = tracker.instances()
         detected = best_overall is not None
         det = DetectionResult(
             source_type="SURVEY",
@@ -296,7 +403,8 @@ def _detect_survey(survey_id: str) -> None:
             frames_processed=frame_count,
             model_version="yolov11x",
             detected=detected,
-            detection_count=len(all_detections_agg),
+            # detection_count = unique physical damages, not raw frame-level detections
+            detection_count=len(unique_instances),
             best_confidence=best_overall["confidence"] if best_overall else None,
             best_class_id=best_overall["class_id"] if best_overall else None,
             best_damage_type=best_overall["damage_type"] if best_overall else None,
@@ -310,6 +418,28 @@ def _detect_survey(survey_id: str) -> None:
             annotated_image_path=None,
         )
         db.add(det)
+
+        # ── Save one SurveyDamageInstance row per unique physical damage ─────
+        from ml_inference import _severity
+        for inst in unique_instances:
+            db.add(SurveyDamageInstance(
+                id=inst.id,
+                survey_id=survey_id,
+                damage_type=inst.damage_type,
+                severity=_severity(inst.best_confidence),
+                best_confidence=inst.best_confidence,
+                lat=inst.lat,
+                lng=inst.lng,
+                first_seen_frame=inst.first_seen_frame,
+                last_seen_frame=inst.last_seen_frame,
+                frame_count=inst.frame_count,
+                chunk_id=inst.chunk_id,
+                bbox_x1=inst.bbox[0] if inst.bbox else None,
+                bbox_y1=inst.bbox[1] if inst.bbox else None,
+                bbox_x2=inst.bbox[2] if inst.bbox else None,
+                bbox_y2=inst.bbox[3] if inst.bbox else None,
+            ))
+
         s.status = "APPROVED" if detected else "REJECTED"
         db.commit()
 

@@ -37,7 +37,7 @@ from auth import hash_password, verify_password, create_access_token
 from database import Base, engine, get_db
 from detection_tasks import schedule_complaint_detection, schedule_survey_detection
 from ml_inference import is_model_loaded, load_model
-from models import AccountDeletionRequest, Complaint, DetectionResult, Survey, User
+from models import AccountDeletionRequest, Complaint, DetectionResult, Survey, SurveyDamageInstance, User
 from schemas import (
     AccountDeletionRequestIn, AdminComplaintOut, AdminDeletionRequestOut,
     AdminSurveyOut, AdminUserOut, BanUserIn, ChunkOut,
@@ -90,6 +90,8 @@ with next(get_db()) as _db:
         "ALTER TABLE surveys ADD COLUMN IF NOT EXISTS longitude FLOAT",
         "ALTER TABLE complaints ADD COLUMN IF NOT EXISTS latitude FLOAT",
         "ALTER TABLE complaints ADD COLUMN IF NOT EXISTS longitude FLOAT",
+        # survey_damage_instances table — created by SQLAlchemy Base.metadata.create_all,
+        # but add any future columns here with IF NOT EXISTS as usual.
     ]
     for stmt in _migrations:
         try:
@@ -203,7 +205,9 @@ def delete_my_account(admin: User = Depends(require_admin), db: Session = Depend
         if c.media_path:
             delete_file(COMPLAINT_BUCKET, c.media_path)
         db.delete(c)
-    db.query(Survey).filter(Survey.user_id == admin.id).delete()
+    for s in db.query(Survey).filter(Survey.user_id == admin.id).all():
+        db.query(SurveyDamageInstance).filter(SurveyDamageInstance.survey_id == s.id).delete()
+        db.delete(s)
     db.delete(admin)
     db.commit()
     return {"message": "Account deleted successfully"}
@@ -337,17 +341,39 @@ def _get_detection_out(db: Session, source_type: str, source_id: str) -> Detecti
         except Exception:
             annotated_url = None
 
-    # Build per-damage-type breakdown from the deduplicated detections list
     all_dets = _json.loads(r.all_detections_json) if r.all_detections_json else []
     damage_breakdown = None
     avg_confidence   = None
-    if all_dets:
-        by_type: dict[str, list[float]] = {}
+
+    # For surveys: build the breakdown from deduplicated SurveyDamageInstance rows
+    # so the counts reflect unique physical damages, not raw per-frame hits.
+    # For complaints: raw detections are fine (single image, no cross-frame dedup needed).
+    if source_type == "SURVEY":
+        instances = (
+            db.query(SurveyDamageInstance)
+            .filter(SurveyDamageInstance.survey_id == source_id)
+            .all()
+        )
+        if instances:
+            by_type: dict[str, list[float]] = {}
+            for inst in instances:
+                by_type.setdefault(inst.damage_type, []).append(inst.best_confidence)
+            damage_breakdown = [
+                DamageTypeBreakdown(
+                    damage_type=dt,
+                    count=len(confs),
+                    avg_confidence=round(sum(confs) / len(confs), 4),
+                )
+                for dt, confs in sorted(by_type.items(), key=lambda x: -len(x[1]))
+            ]
+            all_confs = [inst.best_confidence for inst in instances]
+            avg_confidence = round(sum(all_confs) / len(all_confs), 4)
+    elif all_dets:
+        by_type = {}
         for d in all_dets:
             dt   = d.get("damage_type") or d.get("class_name", "UNKNOWN")
             conf = float(d.get("confidence", 0.0))
             by_type.setdefault(dt, []).append(conf)
-        # Sort by count descending so the most common damage appears first
         damage_breakdown = [
             DamageTypeBreakdown(
                 damage_type=dt,
@@ -550,9 +576,11 @@ def admin_get_all_detections(admin: User = Depends(require_admin), db: Session =
     for row in survey_det_rows:
         if not row.all_detections_json:
             continue
+        # Skip orphaned DetectionResult rows whose survey was deleted
         survey = db.get(Survey, row.source_id)
-        if survey:
-            survey_titles[survey.id] = survey.title
+        if not survey:
+            continue
+        survey_titles[survey.id] = survey.title
         for d in _json.loads(row.all_detections_json):
             lat, lng = d.get("lat"), d.get("lng")
             if lat is not None and lng is not None:
@@ -602,13 +630,11 @@ def admin_run_survey_detection(
         raise HTTPException(404, "Survey not found")
     if not survey.course_id:
         raise HTTPException(400, "No video chunks uploaded yet — nothing to analyse")
-    old = (
-        db.query(DetectionResult)
-        .filter(DetectionResult.source_type == "SURVEY", DetectionResult.source_id == survey_id)
-        .first()
-    )
-    if old:
+    for old in db.query(DetectionResult).filter(
+        DetectionResult.source_type == "SURVEY", DetectionResult.source_id == survey_id
+    ).all():
         db.delete(old)
+    db.query(SurveyDamageInstance).filter(SurveyDamageInstance.survey_id == survey_id).delete()
     survey.status = "IN_REVIEW"
     db.commit()
     background_tasks.add_task(schedule_survey_detection, survey_id)
@@ -830,17 +856,18 @@ def delete_survey(survey_id: str, current: User = Depends(get_current_user), db:
             delete_file(SURVEY_GPS_BUCKET, path)
         except Exception as e:
             logger.warning("Could not delete GPS file %s: %s", path, e)
-    # Delete detection result, best-frame image, and all annotated videos
-    det = (db.query(DetectionResult)
-           .filter(DetectionResult.source_type == "SURVEY", DetectionResult.source_id == survey_id)
-           .first())
-    if det:
+    # Delete all detection results for this survey (re-runs can leave multiple rows)
+    for det in db.query(DetectionResult).filter(
+        DetectionResult.source_type == "SURVEY", DetectionResult.source_id == survey_id
+    ).all():
         if det.annotated_image_path:
             try:
                 delete_file(DETECTION_BUCKET, det.annotated_image_path)
             except Exception:
                 pass
         db.delete(det)
+    # Delete deduplicated damage instances
+    db.query(SurveyDamageInstance).filter(SurveyDamageInstance.survey_id == survey_id).delete()
     # Delete annotated videos uploaded by the AI pipeline (surveys/{survey_id}/annotated_*.mp4)
     try:
         for path in list_analyzed_video_files(survey_id):
@@ -922,10 +949,10 @@ def get_survey_detections(
     db: Session = Depends(get_db)
 ):
     """
-    Return GPS-tagged damage detections for a completed survey.
-    Each item includes damage_type, severity, confidence, lat, lng,
-    server_chunk_id (to match back to a local VideoChunk), and frame_idx.
-    Only items with valid GPS coordinates are returned.
+    Return deduplicated damage instances for a completed survey.
+    Each item represents one unique physical damage (not one frame-level detection).
+    Reads from survey_damage_instances; falls back to all_detections_json for
+    surveys processed before the tracker was introduced.
     """
     survey = db.get(Survey, survey_id)
     if not survey:
@@ -933,6 +960,32 @@ def get_survey_detections(
     if current.role not in ("admin", "super_admin") and survey.user_id != current.id:
         raise HTTPException(403, "Access denied")
 
+    # ── Primary: read from the deduplicated instances table ─────────────────
+    instances = (
+        db.query(SurveyDamageInstance)
+        .filter(SurveyDamageInstance.survey_id == survey_id)
+        .order_by(SurveyDamageInstance.detected_at)
+        .all()
+    )
+    if instances:
+        result = []
+        for inst in instances:
+            if inst.lat is None or inst.lng is None:
+                continue
+            result.append({
+                "instance_id":     inst.id,
+                "damage_type":     inst.damage_type,
+                "severity":        inst.severity,
+                "confidence":      inst.best_confidence,
+                "latitude":        inst.lat,
+                "longitude":       inst.lng,
+                "frame_count":     inst.frame_count,
+                "server_chunk_id": inst.chunk_id,
+                "frame_idx":       inst.first_seen_frame,
+            })
+        return {"survey_id": survey_id, "detections": result}
+
+    # ── Fallback: old surveys without instance rows (parse raw JSON) ─────────
     det = (
         db.query(DetectionResult)
         .filter(DetectionResult.source_type == "SURVEY", DetectionResult.source_id == survey_id)
@@ -942,19 +995,27 @@ def get_survey_detections(
     if not det or not det.all_detections_json:
         return {"survey_id": survey_id, "detections": []}
 
-    all_dets = _json.loads(det.all_detections_json)
+    seen_instances: set[str] = set()
     result = []
-    for d in all_dets:
+    for d in _json.loads(det.all_detections_json):
         lat = d.get("lat")
         lng = d.get("lng")
         if lat is None or lng is None:
             continue
+        # Deduplicate by instance_id if present (backfilled from tagged JSON)
+        iid = d.get("instance_id")
+        if iid:
+            if iid in seen_instances:
+                continue
+            seen_instances.add(iid)
         result.append({
+            "instance_id":     iid,
             "damage_type":     d.get("damage_type") or d.get("class_name", "UNKNOWN"),
             "severity":        d.get("severity"),
             "confidence":      float(d.get("confidence", 0.0)),
             "latitude":        float(lat),
             "longitude":       float(lng),
+            "frame_count":     None,
             "server_chunk_id": d.get("server_chunk_id"),
             "frame_idx":       d.get("frame_idx", 0),
         })
@@ -1081,8 +1142,10 @@ def admin_approve_deletion(
             if c.media_path:
                 delete_file(COMPLAINT_BUCKET, c.media_path)
             db.delete(c)
-        # Delete user's surveys
-        db.query(Survey).filter(Survey.user_id == req.user_id).delete()
+        # Delete user's surveys and their damage instances
+        for s in db.query(Survey).filter(Survey.user_id == req.user_id).all():
+            db.query(SurveyDamageInstance).filter(SurveyDamageInstance.survey_id == s.id).delete()
+            db.delete(s)
         db.delete(user)
     req.status = "APPROVED"
     db.commit()

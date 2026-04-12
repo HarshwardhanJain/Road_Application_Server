@@ -94,6 +94,34 @@ class DetectionResult(Base):
     detected_at        = Column(DateTime(timezone=True), server_default=func.now())
 
 
+class SurveyDamageInstance(Base):
+    """
+    One row per unique physical damage identified in a survey video.
+
+    The tracker assigns a stable UUID to each real-world damage by matching
+    detections across frames using GPS distance (primary) or a frame-window
+    fallback when GPS is unavailable. This prevents the same pothole/crack
+    from being counted multiple times just because it appears in consecutive frames.
+    """
+    __tablename__ = "survey_damage_instances"
+    id              = Column(String, primary_key=True)          # UUID assigned by tracker
+    survey_id       = Column(String, nullable=False, index=True)
+    damage_type     = Column(String, nullable=False)            # canonical e.g. "POTHOLE"
+    severity        = Column(String, nullable=True)             # LOW/MEDIUM/HIGH/CRITICAL
+    best_confidence = Column(Float, nullable=False)
+    lat             = Column(Float, nullable=True)
+    lng             = Column(Float, nullable=True)
+    first_seen_frame = Column(Integer, nullable=False)
+    last_seen_frame  = Column(Integer, nullable=False)
+    frame_count     = Column(Integer, nullable=False, default=1)  # frames this damage appeared in
+    chunk_id        = Column(String, nullable=True)              # server chunk UUID
+    bbox_x1         = Column(Float, nullable=True)
+    bbox_y1         = Column(Float, nullable=True)
+    bbox_x2         = Column(Float, nullable=True)
+    bbox_y2         = Column(Float, nullable=True)
+    detected_at     = Column(DateTime(timezone=True), server_default=func.now())
+
+
 class AccountDeletionRequest(Base):
     __tablename__ = "account_deletion_requests"
     id = Column(String, primary_key=True, default=gen_uuid)

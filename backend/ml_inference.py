@@ -84,6 +84,7 @@ def _infer_on_frame(frame_bgr: np.ndarray) -> dict:
         iou=IOU_THRESHOLD,
         imgsz=INFERENCE_IMGSZ,
         device=_device,
+        half=(_device == "cuda"),   # FP16 on GPU only — same as the offline script
         verbose=False,
     )[0]
 
@@ -141,14 +142,25 @@ def _infer_on_frame(frame_bgr: np.ndarray) -> dict:
     }
 
 
-def annotate_video(video_bytes: bytes, fps_sample: float = 1.0) -> bytes:
+def process_video(video_bytes: bytes, frame_step: int = 3) -> tuple[bytes, list[tuple[int, list[dict]]]]:
     """
-    Produce an annotated copy of the video with bounding boxes drawn on frames
-    where damage is detected. Model runs at fps_sample (default 1fps) for
-    efficiency; all other frames are written through unannotated.
-    Returns MP4 bytes of the annotated video.
+    Single-pass video processor — mirrors the offline Single_Video_Prediction.py script.
+
+    Reads every frame once. Every `frame_step`-th frame is run through the model
+    (default: every 3rd frame). All frames are written to the output video; inferred
+    frames carry bounding-box annotations, skipped frames are written through as-is.
+
+    Returns
+    -------
+    annotated_bytes : bytes
+        MP4-encoded annotated video.
+    frame_detections : list of (frame_idx, detections)
+        One entry per *inferred* frame. `detections` is the same list of dicts
+        returned by _infer_on_frame — each dict has class_id, class_name,
+        damage_type, confidence, x1/y1/x2/y2.
+        frame_idx is the 0-based index in the full (non-skipped) frame sequence.
     """
-    import tempfile, os
+    import tempfile
     cap    = None
     writer = None
     with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp_in:
@@ -166,40 +178,45 @@ def annotate_video(video_bytes: bytes, fps_sample: float = 1.0) -> bytes:
         if width == 0 or height == 0:
             raise RuntimeError(f"Video has invalid dimensions {width}x{height}")
 
-        # Try codecs in descending preference.
-        # mp4v first — works everywhere without external DLLs.
-        # avc1 last — requires openh264 on Windows; fine on Linux.
         writer = None
         for fourcc_str in ("mp4v", "XVID", "avc1"):
             fourcc = cv2.VideoWriter_fourcc(*fourcc_str)
             w = cv2.VideoWriter(tmp_out_path, fourcc, vid_fps, (width, height))
             if w.isOpened():
                 writer = w
-                logger.info("annotate_video: using codec %s (%dx%d @ %.1ffps)", fourcc_str, width, height, vid_fps)
+                logger.info("process_video: codec=%s  %dx%d @ %.1ffps  frame_step=%d",
+                            fourcc_str, width, height, vid_fps, frame_step)
                 break
             w.release()
         if writer is None:
             raise RuntimeError("No usable VideoWriter codec found (tried mp4v, XVID, avc1)")
 
-        interval  = max(1, int(vid_fps / fps_sample))
+        frame_detections: list[tuple[int, list[dict]]] = []
         frame_idx = 0
+
         while cap.isOpened():
             ret, frame = cap.read()
             if not ret:
                 break
-            if frame_idx % interval == 0:
-                # Pass the raw BGR numpy array — no JPEG encode/decode loss.
-                r = _infer_on_frame(frame)
-                if r["detected"]:
-                    ann = cv2.imdecode(
-                        np.frombuffer(r["annotated_image_bytes"], np.uint8),
-                        cv2.IMREAD_COLOR,
-                    )
-                    writer.write(ann)
-                else:
-                    writer.write(frame)
+
+            if frame_step > 1 and frame_idx % frame_step != 0:
+                # Skip inference — write frame through unannotated (same as the script)
+                writer.write(frame)
+                frame_idx += 1
+                continue
+
+            r = _infer_on_frame(frame)
+            frame_detections.append((frame_idx, r["all_detections"]))
+
+            if r["detected"]:
+                ann = cv2.imdecode(
+                    np.frombuffer(r["annotated_image_bytes"], np.uint8),
+                    cv2.IMREAD_COLOR,
+                )
+                writer.write(ann)
             else:
                 writer.write(frame)
+
             frame_idx += 1
 
         cap.release();    cap    = None
@@ -210,7 +227,10 @@ def annotate_video(video_bytes: bytes, fps_sample: float = 1.0) -> bytes:
             raise RuntimeError("VideoWriter produced an empty output file — codec wrote nothing")
 
         with open(tmp_out_path, "rb") as f:
-            return f.read()
+            annotated_bytes = f.read()
+
+        return annotated_bytes, frame_detections
+
     finally:
         if cap    is not None: cap.release()
         if writer is not None: writer.release()
@@ -218,11 +238,16 @@ def annotate_video(video_bytes: bytes, fps_sample: float = 1.0) -> bytes:
         if os.path.exists(tmp_out_path): os.unlink(tmp_out_path)
 
 
+# kept for any callers outside detection_tasks that may use these directly
+def annotate_video(video_bytes: bytes, fps_sample: float = 1.0) -> bytes:
+    """Thin wrapper — use process_video() for new code."""
+    frame_step = max(1, round(30 / fps_sample))  # approximate; process_video uses count-based step
+    annotated, _ = process_video(video_bytes, frame_step=frame_step)
+    return annotated
+
+
 def extract_video_frames(video_bytes: bytes, fps_sample: float = 1.0) -> list[bytes]:
-    """
-    Extract frames from a video at `fps_sample` frames per second.
-    Returns a list of JPEG-encoded frame bytes.
-    """
+    """Thin wrapper — use process_video() for new code."""
     import tempfile
     frames = []
     with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:

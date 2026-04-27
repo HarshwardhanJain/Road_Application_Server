@@ -188,3 +188,29 @@ class AdminDeletionRequestOut(BaseModel):
     reason: str | None
     requested_at: str       # ISO datetime string
     status: str
+
+
+# ── Analytics ─────────────────────────────────────────────────────────────────
+
+class AnalyticsTimelinePoint(BaseModel):
+    month: str          # "2026-01"
+    complaints: int
+    surveys: int
+
+class DamageBreakdownPoint(BaseModel):
+    month: str
+    damage_type: str
+    count: int
+
+
+# ── Reports ───────────────────────────────────────────────────────────────────
+
+class ReportGenerateIn(BaseModel):
+    from_ms: int
+    to_ms: int
+    damage_type: str | None = None
+    include_ai: bool = True
+
+class ReportGenerateOut(BaseModel):
+    report_text: str
+    stats: dict

@@ -1,10 +1,15 @@
 # main.py
+import csv
+import io
 import json as _json
 import logging
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from math import radians, cos, sin, asin, sqrt
+from pydantic import BaseModel
 
 
 def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -54,7 +59,8 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 
-from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, UploadFile, status
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, UploadFile, status
+from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from jose import jwt, JWTError
 from sqlalchemy.orm import Session
@@ -66,9 +72,10 @@ from ml_inference import is_model_loaded, load_model
 from models import AccountDeletionRequest, Complaint, DetectionResult, Survey, SurveyDamageInstance, User
 from schemas import (
     AccountDeletionRequestIn, AdminComplaintOut, AdminDeletionRequestOut,
-    AdminSurveyOut, AdminUserOut, BanUserIn, ChunkOut,
-    ComplaintDetailOut, ComplaintListItem, DamageTypeBreakdown, DetectionResultOut,
-    MessageOut, MeOut, RegisterIn, RegisterOut, LoginIn, TokenOut,
+    AdminSurveyOut, AdminUserOut, AnalyticsTimelinePoint, BanUserIn, ChunkOut,
+    ComplaintDetailOut, ComplaintListItem, DamageBreakdownPoint, DamageTypeBreakdown,
+    DetectionResultOut, MessageOut, MeOut, RegisterIn, RegisterOut, LoginIn, TokenOut,
+    ReportGenerateIn, ReportGenerateOut,
     SurveyDetailOut, SurveyIn, SurveyListItem, UpdateComplaintStatusIn,
     UpdateProfileIn, WarnUserIn,
 )
@@ -1214,3 +1221,411 @@ def _deletion_request_out(r: AccountDeletionRequest) -> dict:
         "requested_at": r.requested_at.isoformat() if r.requested_at else "",
         "status": r.status,
     }
+
+
+# ── Analytics endpoints ────────────────────────────────────────────────────────
+
+def _epoch_to_str(epoch_ms: int) -> str:
+    return datetime.fromtimestamp(epoch_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+
+_UNICODE_MAP = str.maketrans({
+    "—": "-", "–": "-",          # em/en dash
+    "‘": "'", "’": "'",          # curly single quotes
+    "“": '"', "”": '"',          # curly double quotes
+    "…": "...",                       # ellipsis
+    "·": "*", "•": "*",          # bullets
+    " ": " ",                         # non-breaking space
+})
+
+def _safe(text: str) -> str:
+    """Replace common Unicode characters with latin-1 equivalents for fpdf."""
+    return text.translate(_UNICODE_MAP).encode("latin-1", errors="replace").decode("latin-1")
+
+
+def _pdf_write_markdown(pdf, text: str, font_size: int = 9):
+    """Write text to PDF, rendering **bold** markers as bold font."""
+    import re
+    for line in text.split("\n"):
+        if not line.strip():
+            pdf.ln(3)
+            continue
+        parts = re.split(r"\*\*(.+?)\*\*", line)
+        for i, part in enumerate(parts):
+            if not part:
+                continue
+            pdf.set_font("Helvetica", "B" if i % 2 == 1 else "", font_size)
+            pdf.write(5, _safe(part))
+        pdf.ln()
+
+
+@app.get("/admin/analytics/timeline", response_model=List[AnalyticsTimelinePoint])
+def admin_analytics_timeline(
+    from_ms: int = Query(...),
+    to_ms: int   = Query(...),
+    admin: User  = Depends(require_admin),
+    db: Session  = Depends(get_db)
+):
+    from sqlalchemy import text as sa_text
+    complaint_rows = db.execute(sa_text("""
+        SELECT
+            to_char(date_trunc('month', to_timestamp(submitted_at / 1000.0)), 'YYYY-MM') AS month,
+            COUNT(*) AS cnt
+        FROM complaints
+        WHERE submitted_at >= :from_ms AND submitted_at <= :to_ms
+        GROUP BY 1
+        ORDER BY 1
+    """), {"from_ms": from_ms, "to_ms": to_ms}).fetchall()
+
+    survey_rows = db.execute(sa_text("""
+        SELECT
+            to_char(date_trunc('month', to_timestamp(submitted_at / 1000.0)), 'YYYY-MM') AS month,
+            COUNT(*) AS cnt
+        FROM surveys
+        WHERE submitted_at >= :from_ms AND submitted_at <= :to_ms
+        GROUP BY 1
+        ORDER BY 1
+    """), {"from_ms": from_ms, "to_ms": to_ms}).fetchall()
+
+    complaint_map = {r.month: r.cnt for r in complaint_rows}
+    survey_map    = {r.month: r.cnt for r in survey_rows}
+    all_months    = sorted(set(complaint_map) | set(survey_map))
+
+    return [
+        AnalyticsTimelinePoint(
+            month=m,
+            complaints=complaint_map.get(m, 0),
+            surveys=survey_map.get(m, 0)
+        )
+        for m in all_months
+    ]
+
+
+@app.get("/admin/analytics/damage-breakdown", response_model=List[DamageBreakdownPoint])
+def admin_analytics_damage_breakdown(
+    from_ms: int = Query(...),
+    to_ms: int   = Query(...),
+    admin: User  = Depends(require_admin),
+    db: Session  = Depends(get_db)
+):
+    from sqlalchemy import text as sa_text
+    complaint_rows = db.execute(sa_text("""
+        SELECT
+            to_char(date_trunc('month', to_timestamp(c.submitted_at / 1000.0)), 'YYYY-MM') AS month,
+            d.best_damage_type AS damage_type,
+            COUNT(*) AS cnt
+        FROM complaints c
+        JOIN detection_results d
+          ON d.source_type = 'COMPLAINT' AND d.source_id = c.id
+        WHERE c.submitted_at >= :from_ms AND c.submitted_at <= :to_ms
+          AND d.best_damage_type IS NOT NULL
+        GROUP BY 1, 2
+        ORDER BY 1, 3 DESC
+    """), {"from_ms": from_ms, "to_ms": to_ms}).fetchall()
+
+    survey_rows = db.execute(sa_text("""
+        SELECT
+            to_char(date_trunc('month', to_timestamp(s.submitted_at / 1000.0)), 'YYYY-MM') AS month,
+            sdi.damage_type,
+            COUNT(*) AS cnt
+        FROM survey_damage_instances sdi
+        JOIN surveys s ON s.id = sdi.survey_id
+        WHERE s.submitted_at >= :from_ms AND s.submitted_at <= :to_ms
+        GROUP BY 1, 2
+        ORDER BY 1, 3 DESC
+    """), {"from_ms": from_ms, "to_ms": to_ms}).fetchall()
+
+    combined: dict[tuple, int] = {}
+    for r in list(complaint_rows) + list(survey_rows):
+        key = (r.month, r.damage_type)
+        combined[key] = combined.get(key, 0) + r.cnt
+
+    return [
+        DamageBreakdownPoint(month=k[0], damage_type=k[1], count=v)
+        for k, v in sorted(combined.items())
+    ]
+
+
+@app.post("/admin/reports/generate", response_model=ReportGenerateOut)
+async def admin_generate_report(
+    body: ReportGenerateIn,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    from_ms, to_ms = body.from_ms, body.to_ms
+
+    complaint_q = db.query(Complaint).filter(
+        Complaint.submitted_at >= from_ms, Complaint.submitted_at <= to_ms
+    )
+    if body.damage_type:
+        complaint_q = complaint_q.filter(Complaint.damage_type == body.damage_type)
+    complaints = complaint_q.all()
+
+    surveys = db.query(Survey).filter(
+        Survey.submitted_at >= from_ms, Survey.submitted_at <= to_ms
+    ).all()
+
+    status_counts: dict[str, int] = {}
+    for c in complaints:
+        status_counts[c.status] = status_counts.get(c.status, 0) + 1
+
+    dtype_counts: dict[str, int] = {}
+    confidences: list[float] = []
+    for c in complaints:
+        dr = db.query(DetectionResult).filter(
+            DetectionResult.source_type == "COMPLAINT",
+            DetectionResult.source_id == c.id
+        ).first()
+        if dr and dr.best_damage_type:
+            dtype_counts[dr.best_damage_type] = dtype_counts.get(dr.best_damage_type, 0) + 1
+        if dr and dr.best_confidence:
+            confidences.append(float(dr.best_confidence))
+
+    survey_ids = [s.id for s in surveys]
+    survey_instances = db.query(SurveyDamageInstance).filter(
+        SurveyDamageInstance.survey_id.in_(survey_ids)
+    ).all() if survey_ids else []
+
+    for inst in survey_instances:
+        dtype_counts[inst.damage_type] = dtype_counts.get(inst.damage_type, 0) + 1
+        if inst.best_confidence:
+            confidences.append(float(inst.best_confidence))
+
+    lat_lng_counts: dict[tuple, int] = {}
+    for c in complaints:
+        if c.latitude and c.longitude:
+            key = (round(float(c.latitude), 3), round(float(c.longitude), 3))
+            lat_lng_counts[key] = lat_lng_counts.get(key, 0) + 1
+    top_areas = sorted(lat_lng_counts.items(), key=lambda x: -x[1])[:5]
+
+    stats = {
+        "total_complaints": len(complaints),
+        "total_surveys": len(surveys),
+        "status_breakdown": status_counts,
+        "damage_type_breakdown": dtype_counts,
+        "avg_confidence": round(sum(confidences) / len(confidences), 3) if confidences else None,
+        "top_affected_areas": [{"lat": k[0], "lng": k[1], "count": v} for k, v in top_areas],
+        "survey_damage_instances": len(survey_instances),
+        "period": f"{_epoch_to_str(from_ms)} to {_epoch_to_str(to_ms)}",
+    }
+
+    report_text = ""
+    if body.include_ai:
+        try:
+            import httpx
+            api_key = settings.GROQ_API_KEY
+            async with httpx.AsyncClient(verify=False, timeout=30.0) as client:
+                resp = await client.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": "llama-3.3-70b-versatile",
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": (
+                                    "You are a government road infrastructure analyst for Haryana State. "
+                                    "Generate a formal, concise road damage report in professional English. "
+                                    "Structure it with: Executive Summary, Key Findings, Damage Analysis, and Recommendations. "
+                                    "Be specific with numbers. Keep it under 400 words."
+                                ),
+                            },
+                            {
+                                "role": "user",
+                                "content": f"Generate a road damage report based on this data:\n\n{_json.dumps(stats, indent=2)}",
+                            },
+                        ],
+                        "max_tokens": 1024,
+                    },
+                )
+                resp.raise_for_status()
+                report_text = resp.json()["choices"][0]["message"]["content"] or ""
+        except Exception as e:
+            logging.getLogger("reports").error("Groq report generation failed: %s", e)
+            report_text = f"[AI report unavailable: {e}]"
+
+    return ReportGenerateOut(report_text=report_text, stats=stats)
+
+
+class ExportReportIn(BaseModel):
+    from_ms: int
+    to_ms: int
+    format: str = "csv"
+    damage_type: str | None = None
+    report_text: str = ""
+
+
+@app.post("/admin/reports/export")
+def admin_export_report(
+    body: ExportReportIn,
+    admin: User  = Depends(require_admin),
+    db: Session  = Depends(get_db)
+):
+    import re as _re
+
+    complaint_q = db.query(Complaint).filter(
+        Complaint.submitted_at >= body.from_ms, Complaint.submitted_at <= body.to_ms
+    )
+    if body.damage_type:
+        complaint_q = complaint_q.filter(Complaint.damage_type == body.damage_type)
+    complaints = complaint_q.order_by(Complaint.submitted_at.desc()).all()
+
+    survey_q = db.query(Survey).filter(
+        Survey.submitted_at >= body.from_ms, Survey.submitted_at <= body.to_ms
+    )
+    surveys = survey_q.order_by(Survey.submitted_at.desc()).all()
+
+    survey_ids = [s.id for s in surveys]
+    damage_instances = (
+        db.query(SurveyDamageInstance)
+        .filter(SurveyDamageInstance.survey_id.in_(survey_ids))
+        .order_by(SurveyDamageInstance.survey_id, SurveyDamageInstance.best_confidence.desc())
+        .all()
+        if survey_ids else []
+    )
+    # build a quick lookup: survey_id -> survey title
+    survey_title_map = {s.id: s.title for s in surveys}
+
+    timestamp = datetime.now(timezone.utc).strftime('%Y-%m-%d_%H-%M')
+    clean_narrative = _re.sub(r"\*\*(.+?)\*\*", r"\1", body.report_text) if body.report_text else ""
+
+    # ── Excel ─────────────────────────────────────────────────────────────────
+    # ── PDF ───────────────────────────────────────────────────────────────────
+    if body.format == "pdf":
+        try:
+            from fpdf import FPDF
+        except ImportError:
+            raise HTTPException(500, "fpdf2 not installed on server")
+
+        pdf = FPDF(orientation="L", unit="mm", format="A4")  # landscape for wider tables
+        pdf.set_auto_page_break(auto=True, margin=12)
+        pdf.add_page()
+
+        # Title block
+        pdf.set_font("Helvetica", "B", 18)
+        pdf.cell(0, 12, "Road Damage Inspection Report", ln=True, align="C")
+        pdf.set_font("Helvetica", "", 10)
+        pdf.cell(0, 6, _safe(f"Period: {_epoch_to_str(body.from_ms)}  to  {_epoch_to_str(body.to_ms)}"), ln=True, align="C")
+        if body.damage_type:
+            pdf.cell(0, 5, _safe(f"Filter: {body.damage_type.replace('_', ' ').title()}"), ln=True, align="C")
+        pdf.ln(5)
+
+        # Summary bar
+        pdf.set_fill_color(21, 101, 192)
+        pdf.set_text_color(255, 255, 255)
+        pdf.set_font("Helvetica", "B", 9)
+        pdf.cell(0, 7,
+                 _safe(f"  Complaints: {len(complaints)}     Surveys: {len(surveys)}     Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}"),
+                 ln=True, fill=True)
+        pdf.set_text_color(0, 0, 0)
+        pdf.ln(5)
+
+        def _pdf_table(pdf, title: str, col_headers: list, col_widths: list, rows: list):
+            pdf.set_font("Helvetica", "B", 11)
+            pdf.set_fill_color(232, 240, 254)
+            pdf.cell(0, 8, _safe(f"  {title}"), ln=True, fill=True)
+            pdf.ln(2)
+
+            # Header row
+            pdf.set_fill_color(21, 101, 192)
+            pdf.set_text_color(255, 255, 255)
+            pdf.set_font("Helvetica", "B", 8)
+            for h, w in zip(col_headers, col_widths):
+                pdf.cell(w, 8, _safe(h), border=1, align="C", fill=True)
+            pdf.ln()
+            pdf.set_text_color(0, 0, 0)
+
+            # Data rows
+            for i, row in enumerate(rows):
+                if i % 2 == 0:
+                    pdf.set_fill_color(227, 242, 253)
+                else:
+                    pdf.set_fill_color(255, 255, 255)
+                pdf.set_font("Helvetica", "", 8)
+                for val, w in zip(row, col_widths):
+                    pdf.cell(w, 7, _safe(str(val)), border=1, align="C", fill=True)
+                pdf.ln()
+            pdf.ln(4)
+
+        # Complaints table — landscape A4 usable width 277mm (297 - 2*10 margins)
+        _pdf_table(
+            pdf, "Complaints",
+            ["ID (short)", "Title", "Damage Type", "Status", "Latitude", "Longitude", "Submitted By", "Date"],
+            [20, 70, 32, 24, 22, 22, 60, 27],
+            [[
+                c.id[:8],
+                (c.title or "")[:40],
+                (c.damage_type or "").replace("_", " "),
+                c.status or "",
+                str(round(float(c.latitude), 4)) if c.latitude else "-",
+                str(round(float(c.longitude), 4)) if c.longitude else "-",
+                (c.user_email or "")[:32],
+                _epoch_to_str(c.submitted_at)[:10],
+            ] for c in complaints]
+        )
+
+        # Survey summary table
+        _pdf_table(
+            pdf, "Surveys",
+            ["ID (short)", "Title", "Status", "Time of Day", "Duration (s)", "Surveyor", "Date"],
+            [20, 80, 24, 26, 22, 78, 27],
+            [[
+                s.id[:8],
+                (s.title or "")[:46],
+                s.status or "",
+                s.time_of_day or "-",
+                str(int(s.duration_seconds)) if s.duration_seconds else "-",
+                (s.user_email or "")[:38],
+                _epoch_to_str(s.submitted_at)[:10],
+            ] for s in surveys]
+        )
+
+        # Survey damage detections table (GPS-tagged)
+        _pdf_table(
+            pdf, "Survey Damage Detections",
+            ["Survey ID", "Survey Title", "Damage Type", "Severity", "Confidence", "Latitude", "Longitude", "Detected At"],
+            [20, 80, 36, 26, 24, 28, 28, 35],
+            [[
+                d.survey_id[:8],
+                (survey_title_map.get(d.survey_id) or "")[:46],
+                (d.damage_type or "").replace("_", " "),
+                d.severity or "-",
+                f"{round(d.best_confidence * 100, 1)}%" if d.best_confidence else "-",
+                str(round(d.lat, 5)) if d.lat else "-",
+                str(round(d.lng, 5)) if d.lng else "-",
+                d.detected_at.strftime("%Y-%m-%d") if d.detected_at else "-",
+            ] for d in damage_instances]
+        )
+
+        # AI narrative — after tables
+        if body.report_text:
+            pdf.set_font("Helvetica", "B", 11)
+            pdf.set_fill_color(232, 240, 254)
+            pdf.cell(0, 8, "  AI Narrative", ln=True, fill=True)
+            pdf.ln(2)
+            # Strip any leading title line the LLM may have output (e.g. "Road Damage Report")
+            import re as _re2
+            narrative = body.report_text.strip()
+            narrative = _re2.sub(
+                r"^\*{0,2}[Rr]oad\s+[Dd]amage[^*\n]*\*{0,2}\s*\n?",
+                "", narrative
+            ).lstrip("\n")
+            _pdf_write_markdown(pdf, narrative, font_size=9)
+            pdf.ln(6)
+
+        pdf.set_font("Helvetica", "B", 9)
+        pdf.cell(0, 7, _safe(
+            f"End of Report - {len(complaints)} complaint(s), {len(surveys)} survey(s), {len(damage_instances)} damage detection(s)"
+        ), ln=True, align="C")
+
+        pdf_bytes = bytes(pdf.output())
+        return StreamingResponse(
+            io.BytesIO(pdf_bytes),
+            media_type="application/pdf",
+            headers={"Content-Disposition": f"attachment; filename=RoadDamageReport_{timestamp}.pdf"}
+        )
+
+    raise HTTPException(400, "format must be 'pdf'")

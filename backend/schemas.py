@@ -193,13 +193,18 @@ class AdminDeletionRequestOut(BaseModel):
 # ── Analytics ─────────────────────────────────────────────────────────────────
 
 class AnalyticsTimelinePoint(BaseModel):
-    month: str          # "2026-01"
+    period: str         # "2026-01" (month), "2026-01-07" (day/week)
     complaints: int
     surveys: int
 
 class DamageBreakdownPoint(BaseModel):
-    month: str
+    period: str
     damage_type: str
+    count: int
+
+class SeverityTrendPoint(BaseModel):
+    period: str
+    severity: str   # LOW | MEDIUM | HIGH | CRITICAL
     count: int
 
 

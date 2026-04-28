@@ -292,12 +292,12 @@ def extract_video_frames(video_bytes: bytes, fps_sample: float = 1.0) -> list[by
 # Maps model class names / RDD dataset codes to canonical damage type labels.
 # Extend this dict to match the actual class names in your fine-tuned model.
 _CLASS_MAP = {
-    "D00": "LONGITUDINAL CRACK",   # Linear longitudinal cracking
-    "D10": "TRANSVERSE CRACK",     # Linear transverse cracking
-    "D20": "ALLIGATOR CRACK",      # Fatigue / alligator cracking
+    "D00": "LONGITUDINAL_CRACK",   # Linear longitudinal cracking
+    "D10": "TRANSVERSE_CRACK",     # Linear transverse cracking
+    "D20": "ALLIGATOR_CRACK",      # Fatigue / alligator cracking
     "D40": "POTHOLE",              # Potholes
-    "D43": "MARKING DAMAGE",       # Crosswalk blur / road marking damage
-    "D44": "MARKING DAMAGE",       # White line blur / road marking damage
+    "D43": "OTHER",                # Crosswalk blur / road marking damage
+    "D44": "OTHER",                # White line blur / road marking damage
 }
 
 

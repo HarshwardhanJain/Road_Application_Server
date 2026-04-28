@@ -75,7 +75,7 @@ from schemas import (
     AdminSurveyOut, AdminUserOut, AnalyticsTimelinePoint, BanUserIn, ChunkOut,
     ComplaintDetailOut, ComplaintListItem, DamageBreakdownPoint, DamageTypeBreakdown,
     DetectionResultOut, MessageOut, MeOut, RegisterIn, RegisterOut, LoginIn, TokenOut,
-    ReportGenerateIn, ReportGenerateOut,
+    ReportGenerateIn, ReportGenerateOut, SeverityTrendPoint,
     SurveyDetailOut, SurveyIn, SurveyListItem, UpdateComplaintStatusIn,
     UpdateProfileIn, WarnUserIn,
 )
@@ -187,6 +187,25 @@ def health():
 def ml_status(admin: User = Depends(require_admin)):
     """Debug endpoint: check whether the detection model loaded successfully."""
     return {"loaded": is_model_loaded(), "model": "yolov11x"}
+
+
+@app.post("/admin/migrate-damage-types")
+def migrate_damage_types(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """One-time migration: normalise old space-separated damage type names to underscore form."""
+    from sqlalchemy import text as sa_text
+    renames = [
+        ("ALLIGATOR CRACK",    "ALLIGATOR_CRACK"),
+        ("LONGITUDINAL CRACK", "LONGITUDINAL_CRACK"),
+        ("TRANSVERSE CRACK",   "TRANSVERSE_CRACK"),
+        ("MARKING DAMAGE",     "OTHER"),
+    ]
+    totals: dict[str, int] = {}
+    for old, new in renames:
+        r1 = db.execute(sa_text("UPDATE detection_results SET best_damage_type = :new WHERE best_damage_type = :old"), {"old": old, "new": new})
+        r2 = db.execute(sa_text("UPDATE survey_damage_instances SET damage_type = :new WHERE damage_type = :old"), {"old": old, "new": new})
+        totals[f"{old} → {new}"] = (r1.rowcount or 0) + (r2.rowcount or 0)
+    db.commit()
+    return {"migrated": totals}
 
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
@@ -1261,57 +1280,67 @@ def _pdf_write_markdown(pdf, text: str, font_size: int = 9):
 
 @app.get("/admin/analytics/timeline", response_model=List[AnalyticsTimelinePoint])
 def admin_analytics_timeline(
-    from_ms: int = Query(...),
-    to_ms: int   = Query(...),
-    admin: User  = Depends(require_admin),
-    db: Session  = Depends(get_db)
+    from_ms:    int = Query(...),
+    to_ms:      int = Query(...),
+    granularity: str = Query("month"),  # "day", "week", "month"
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
 ):
     from sqlalchemy import text as sa_text
-    complaint_rows = db.execute(sa_text("""
+    if granularity == "day":
+        trunc, fmt = "day",   "YYYY-MM-DD"
+    elif granularity == "week":
+        trunc, fmt = "week",  "YYYY-MM-DD"
+    else:
+        trunc, fmt = "month", "YYYY-MM"
+
+    sql = """
         SELECT
-            to_char(date_trunc('month', to_timestamp(submitted_at / 1000.0)), 'YYYY-MM') AS month,
+            to_char(date_trunc('{trunc}', to_timestamp(submitted_at / 1000.0)), '{fmt}') AS period,
             COUNT(*) AS cnt
-        FROM complaints
+        FROM {table}
         WHERE submitted_at >= :from_ms AND submitted_at <= :to_ms
         GROUP BY 1
         ORDER BY 1
-    """), {"from_ms": from_ms, "to_ms": to_ms}).fetchall()
+    """
+    complaint_rows = db.execute(sa_text(sql.format(trunc=trunc, fmt=fmt, table="complaints")),
+                                {"from_ms": from_ms, "to_ms": to_ms}).fetchall()
+    survey_rows    = db.execute(sa_text(sql.format(trunc=trunc, fmt=fmt, table="surveys")),
+                                {"from_ms": from_ms, "to_ms": to_ms}).fetchall()
 
-    survey_rows = db.execute(sa_text("""
-        SELECT
-            to_char(date_trunc('month', to_timestamp(submitted_at / 1000.0)), 'YYYY-MM') AS month,
-            COUNT(*) AS cnt
-        FROM surveys
-        WHERE submitted_at >= :from_ms AND submitted_at <= :to_ms
-        GROUP BY 1
-        ORDER BY 1
-    """), {"from_ms": from_ms, "to_ms": to_ms}).fetchall()
-
-    complaint_map = {r.month: r.cnt for r in complaint_rows}
-    survey_map    = {r.month: r.cnt for r in survey_rows}
-    all_months    = sorted(set(complaint_map) | set(survey_map))
+    complaint_map = {r.period: r.cnt for r in complaint_rows}
+    survey_map    = {r.period: r.cnt for r in survey_rows}
+    all_periods   = sorted(set(complaint_map) | set(survey_map))
 
     return [
         AnalyticsTimelinePoint(
-            month=m,
-            complaints=complaint_map.get(m, 0),
-            surveys=survey_map.get(m, 0)
+            period=p,
+            complaints=complaint_map.get(p, 0),
+            surveys=survey_map.get(p, 0)
         )
-        for m in all_months
+        for p in all_periods
     ]
 
 
 @app.get("/admin/analytics/damage-breakdown", response_model=List[DamageBreakdownPoint])
 def admin_analytics_damage_breakdown(
-    from_ms: int = Query(...),
-    to_ms: int   = Query(...),
-    admin: User  = Depends(require_admin),
-    db: Session  = Depends(get_db)
+    from_ms:    int = Query(...),
+    to_ms:      int = Query(...),
+    granularity: str = Query("month"),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
 ):
     from sqlalchemy import text as sa_text
-    complaint_rows = db.execute(sa_text("""
+    if granularity == "day":
+        trunc, fmt = "day",   "YYYY-MM-DD"
+    elif granularity == "week":
+        trunc, fmt = "week",  "YYYY-MM-DD"
+    else:
+        trunc, fmt = "month", "YYYY-MM"
+
+    complaint_rows = db.execute(sa_text(f"""
         SELECT
-            to_char(date_trunc('month', to_timestamp(c.submitted_at / 1000.0)), 'YYYY-MM') AS month,
+            to_char(date_trunc('{trunc}', to_timestamp(c.submitted_at / 1000.0)), '{fmt}') AS period,
             d.best_damage_type AS damage_type,
             COUNT(*) AS cnt
         FROM complaints c
@@ -1323,9 +1352,9 @@ def admin_analytics_damage_breakdown(
         ORDER BY 1, 3 DESC
     """), {"from_ms": from_ms, "to_ms": to_ms}).fetchall()
 
-    survey_rows = db.execute(sa_text("""
+    survey_rows = db.execute(sa_text(f"""
         SELECT
-            to_char(date_trunc('month', to_timestamp(s.submitted_at / 1000.0)), 'YYYY-MM') AS month,
+            to_char(date_trunc('{trunc}', to_timestamp(s.submitted_at / 1000.0)), '{fmt}') AS period,
             sdi.damage_type,
             COUNT(*) AS cnt
         FROM survey_damage_instances sdi
@@ -1337,11 +1366,65 @@ def admin_analytics_damage_breakdown(
 
     combined: dict[tuple, int] = {}
     for r in list(complaint_rows) + list(survey_rows):
-        key = (r.month, r.damage_type)
+        key = (r.period, r.damage_type)
         combined[key] = combined.get(key, 0) + r.cnt
 
     return [
-        DamageBreakdownPoint(month=k[0], damage_type=k[1], count=v)
+        DamageBreakdownPoint(period=k[0], damage_type=k[1], count=v)
+        for k, v in sorted(combined.items())
+    ]
+
+
+@app.get("/admin/analytics/severity-trend", response_model=List[SeverityTrendPoint])
+def admin_analytics_severity_trend(
+    from_ms:    int = Query(...),
+    to_ms:      int = Query(...),
+    granularity: str = Query("month"),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    from sqlalchemy import text as sa_text
+    if granularity == "day":
+        trunc, fmt = "day",   "YYYY-MM-DD"
+    elif granularity == "week":
+        trunc, fmt = "week",  "YYYY-MM-DD"
+    else:
+        trunc, fmt = "month", "YYYY-MM"
+
+    complaint_rows = db.execute(sa_text(f"""
+        SELECT
+            to_char(date_trunc('{trunc}', to_timestamp(c.submitted_at / 1000.0)), '{fmt}') AS period,
+            d.severity,
+            COUNT(*) AS cnt
+        FROM complaints c
+        JOIN detection_results d
+          ON d.source_type = 'COMPLAINT' AND d.source_id = c.id
+        WHERE c.submitted_at >= :from_ms AND c.submitted_at <= :to_ms
+          AND d.detected = true AND d.severity IS NOT NULL
+        GROUP BY 1, 2
+        ORDER BY 1, 2
+    """), {"from_ms": from_ms, "to_ms": to_ms}).fetchall()
+
+    survey_rows = db.execute(sa_text(f"""
+        SELECT
+            to_char(date_trunc('{trunc}', to_timestamp(s.submitted_at / 1000.0)), '{fmt}') AS period,
+            sdi.severity,
+            COUNT(*) AS cnt
+        FROM survey_damage_instances sdi
+        JOIN surveys s ON s.id = sdi.survey_id
+        WHERE s.submitted_at >= :from_ms AND s.submitted_at <= :to_ms
+          AND sdi.severity IS NOT NULL
+        GROUP BY 1, 2
+        ORDER BY 1, 2
+    """), {"from_ms": from_ms, "to_ms": to_ms}).fetchall()
+
+    combined: dict[tuple, int] = {}
+    for r in list(complaint_rows) + list(survey_rows):
+        key = (r.period, r.severity)
+        combined[key] = combined.get(key, 0) + r.cnt
+
+    return [
+        SeverityTrendPoint(period=k[0], severity=k[1], count=v)
         for k, v in sorted(combined.items())
     ]
 

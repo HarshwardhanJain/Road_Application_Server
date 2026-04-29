@@ -122,6 +122,18 @@ class SurveyDamageInstance(Base):
     detected_at     = Column(DateTime(timezone=True), server_default=func.now())
 
 
+class Alert(Base):
+    __tablename__ = "alerts"
+    id          = Column(String, primary_key=True, default=gen_uuid)
+    user_id     = Column(String, nullable=False, index=True)
+    title       = Column(String, nullable=False)
+    message     = Column(Text, nullable=False)
+    source_type = Column(String, nullable=True)   # "COMPLAINT" | "SURVEY"
+    source_id   = Column(String, nullable=True)
+    is_read     = Column(Boolean, default=False, nullable=False)
+    created_at  = Column(DateTime(timezone=True), server_default=func.now())
+
+
 class AccountDeletionRequest(Base):
     __tablename__ = "account_deletion_requests"
     id = Column(String, primary_key=True, default=gen_uuid)

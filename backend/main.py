@@ -69,7 +69,7 @@ from auth import hash_password, verify_password, create_access_token
 from database import Base, engine, get_db
 from detection_tasks import schedule_complaint_detection, schedule_survey_detection
 from ml_inference import is_model_loaded, load_model
-from models import AccountDeletionRequest, Complaint, DetectionResult, Survey, SurveyDamageInstance, User
+from models import AccountDeletionRequest, Alert, Complaint, DetectionResult, Survey, SurveyDamageInstance, User
 from schemas import (
     AccountDeletionRequestIn, AdminComplaintOut, AdminDeletionRequestOut,
     AdminSurveyOut, AdminUserOut, AnalyticsTimelinePoint, BanUserIn, ChunkOut,
@@ -86,7 +86,7 @@ from storage import (
     list_analyzed_video_files, list_survey_files, list_survey_gps_files,
     upload_complaint_photo, upload_survey_gps, upload_survey_video,
 )
-from typing import List
+from typing import List, Optional
 
 
 @asynccontextmanager
@@ -125,6 +125,17 @@ with next(get_db()) as _db:
         "ALTER TABLE complaints ADD COLUMN IF NOT EXISTS longitude FLOAT",
         # survey_damage_instances table — created by SQLAlchemy Base.metadata.create_all,
         # but add any future columns here with IF NOT EXISTS as usual.
+        # alerts table
+        """CREATE TABLE IF NOT EXISTS alerts (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            message TEXT NOT NULL,
+            source_type TEXT,
+            source_id TEXT,
+            is_read BOOLEAN NOT NULL DEFAULT FALSE,
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        )""",
     ]
     for stmt in _migrations:
         try:
@@ -528,8 +539,36 @@ def admin_run_complaint_detection(
     return {"message": "Detection queued"}
 
 
+async def _groq_alert_message(system_prompt: str, user_prompt: str, fallback: str) -> str:
+    try:
+        async with httpx.AsyncClient(verify=False, timeout=15.0) as client:
+            resp = await client.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {settings.GROQ_API_KEY}", "Content-Type": "application/json"},
+                json={
+                    "model": "llama-3.3-70b-versatile",
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user",   "content": user_prompt},
+                    ],
+                    "max_tokens": 200,
+                    "temperature": 0.4,
+                },
+            )
+            resp.raise_for_status()
+            return resp.json()["choices"][0]["message"]["content"].strip()
+    except Exception:
+        return fallback
+
+
+_ALERT_SYSTEM = (
+    "You are a government road infrastructure notification system for Haryana State (HARSAC). "
+    "Write a concise in-app notification message (1-2 sentences, no greetings, no sign-offs)."
+)
+
+
 @app.patch("/admin/complaints/{complaint_id}/status", response_model=MessageOut)
-def admin_update_complaint_status(
+async def admin_update_complaint_status(
     complaint_id: str,
     body: UpdateComplaintStatusIn,
     admin: User = Depends(require_admin),
@@ -543,6 +582,55 @@ def admin_update_complaint_status(
         user = db.get(User, complaint.user_id)
         if user:
             user.false_report_count = (user.false_report_count or 0) + 1
+
+    if body.status in ("APPROVED", "REJECTED"):
+        det = (
+            db.query(DetectionResult)
+            .filter(DetectionResult.source_type == "COMPLAINT", DetectionResult.source_id == complaint_id)
+            .order_by(DetectionResult.detected_at.desc())
+            .first()
+        )
+        reported = complaint.damage_type or "unspecified damage"
+
+        if body.status == "APPROVED":
+            if det and det.detected:
+                ai_ctx = f"AI confirmed {det.best_damage_type} at {int((det.best_confidence or 0)*100)}% confidence"
+            else:
+                ai_ctx = "accepted after manual review"
+            msg = await _groq_alert_message(
+                system_prompt=_ALERT_SYSTEM + " Max 60 words.",
+                user_prompt=(
+                    f'Complaint "{complaint.title}" reporting {reported} was APPROVED. '
+                    f"{ai_ctx}. Confirm acceptance and that road repair will be scheduled."
+                ),
+                fallback=f'Your complaint "{complaint.title}" has been approved. Our team will schedule the necessary road repairs.',
+            )
+            alert_title = "Complaint Approved"
+        else:
+            if det and det.detected and det.best_damage_type and det.best_damage_type.upper() != (complaint.damage_type or "").upper():
+                ai_ctx = f"AI detected {det.best_damage_type} ({int((det.best_confidence or 0)*100)}% confidence) instead of the reported {reported}"
+            elif det and not det.detected:
+                ai_ctx = "AI found no road damage in the submitted image"
+            else:
+                ai_ctx = f"AI analysis confidence was insufficient to validate the reported {reported}"
+            msg = await _groq_alert_message(
+                system_prompt=_ALERT_SYSTEM + " Max 80 words. Be specific about any damage-type mismatch.",
+                user_prompt=(
+                    f'Complaint "{complaint.title}" reporting {reported} was REJECTED. '
+                    f"AI result: {ai_ctx}. Explain precisely why it was rejected."
+                ),
+                fallback=f'Your complaint "{complaint.title}" was rejected. {ai_ctx.capitalize()}.',
+            )
+            alert_title = "Complaint Rejected"
+
+        db.add(Alert(
+            user_id=complaint.user_id,
+            title=alert_title,
+            message=msg,
+            source_type="COMPLAINT",
+            source_id=complaint_id,
+        ))
+
     db.commit()
     return {"message": "Status updated"}
 
@@ -588,7 +676,7 @@ def admin_list_surveys(admin: User = Depends(require_admin), db: Session = Depen
     } for s in surveys]
 
 @app.patch("/admin/surveys/{survey_id}/status", response_model=MessageOut)
-def admin_update_survey_status(
+async def admin_update_survey_status(
     survey_id: str,
     body: UpdateComplaintStatusIn,
     admin: User = Depends(require_admin),
@@ -598,8 +686,149 @@ def admin_update_survey_status(
     if not survey:
         raise HTTPException(404, "Survey not found")
     survey.status = body.status
+
+    if body.status in ("APPROVED", "REJECTED"):
+        det = (
+            db.query(DetectionResult)
+            .filter(DetectionResult.source_type == "SURVEY", DetectionResult.source_id == survey_id)
+            .order_by(DetectionResult.detected_at.desc())
+            .first()
+        )
+
+        if body.status == "APPROVED":
+            if det and det.detected:
+                ai_ctx = f"AI found {det.detection_count} damage instance(s) including {det.best_damage_type}"
+            else:
+                ai_ctx = "accepted after manual review"
+            msg = await _groq_alert_message(
+                system_prompt=_ALERT_SYSTEM + " Max 60 words.",
+                user_prompt=(
+                    f'Road survey "{survey.title}" was APPROVED. '
+                    f"{ai_ctx}. Confirm acceptance and that findings will be actioned."
+                ),
+                fallback=f'Your road survey "{survey.title}" has been approved. The findings will be reviewed for action.',
+            )
+            alert_title = "Survey Approved"
+        else:
+            if det and not det.detected:
+                ai_ctx = "AI found no road damage across the submitted video frames"
+            elif det and det.detected:
+                ai_ctx = f"AI detected {det.best_damage_type} but the submission did not meet acceptance criteria"
+            else:
+                ai_ctx = "the submission could not be validated"
+            msg = await _groq_alert_message(
+                system_prompt=_ALERT_SYSTEM + " Max 80 words.",
+                user_prompt=(
+                    f'Road survey "{survey.title}" was REJECTED. '
+                    f"AI result: {ai_ctx}. Explain why it was rejected."
+                ),
+                fallback=f'Your road survey "{survey.title}" was rejected. {ai_ctx.capitalize()}.',
+            )
+            alert_title = "Survey Rejected"
+
+        db.add(Alert(
+            user_id=survey.user_id,
+            title=alert_title,
+            message=msg,
+            source_type="SURVEY",
+            source_id=survey_id,
+        ))
+
     db.commit()
     return {"message": "Survey status updated"}
+
+
+class AdminWarnIn(BaseModel):
+    source_type: str   # "COMPLAINT" | "SURVEY"
+    source_id: str
+    message: str
+
+
+class WarnPreviewIn(BaseModel):
+    source_type: str
+    source_id: str
+
+
+@app.post("/admin/alerts/warn/preview", response_model=MessageOut)
+async def admin_preview_warn_message(
+    body: WarnPreviewIn,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    if body.source_type == "COMPLAINT":
+        source = db.get(Complaint, body.source_id)
+        if not source:
+            raise HTTPException(404, "Complaint not found")
+        reported = source.damage_type or "road damage"
+        det = (
+            db.query(DetectionResult)
+            .filter(DetectionResult.source_type == "COMPLAINT", DetectionResult.source_id == body.source_id)
+            .order_by(DetectionResult.detected_at.desc()).first()
+        )
+        sub_ctx = f'complaint titled "{source.title}" reporting {reported}'
+        if det and det.detected:
+            ai_note = f'AI detected {det.best_damage_type} at {int((det.best_confidence or 0)*100)}% confidence'
+            if det.best_damage_type and det.best_damage_type.upper() != reported.upper():
+                ai_note += f', which differs from the reported {reported}'
+            sub_ctx += f'. {ai_note}'
+        elif det and not det.detected:
+            sub_ctx += '. AI analysis found no road damage in the submitted image'
+    else:
+        source = db.get(Survey, body.source_id)
+        if not source:
+            raise HTTPException(404, "Survey not found")
+        det = (
+            db.query(DetectionResult)
+            .filter(DetectionResult.source_type == "SURVEY", DetectionResult.source_id == body.source_id)
+            .order_by(DetectionResult.detected_at.desc()).first()
+        )
+        sub_ctx = f'road survey titled "{source.title}"'
+        if det and det.detected:
+            sub_ctx += f'. AI detected {det.detection_count} damage instance(s) including {det.best_damage_type}'
+        elif det and not det.detected:
+            sub_ctx += '. AI analysis found no road damage in the submitted footage'
+
+    msg = await _groq_alert_message(
+        system_prompt=(
+            "You are a senior government road infrastructure officer for Haryana State (HARSAC). "
+            "Write a formal, official 2-3 sentence warning notification for a citizen. "
+            "Be precise about the issue. Professional tone. No greetings, no sign-offs. Max 90 words."
+        ),
+        user_prompt=(
+            f"Issue an official warning about the citizen's {sub_ctx}. "
+            "State clearly what the problem is and what the citizen must ensure in future submissions."
+        ),
+        fallback=f'Your submission "{source.title}" has been flagged for review. Please ensure your future submissions are accurate and meet the required standards. Repeated violations may result in further action.',
+    )
+    return {"message": msg}
+
+
+@app.post("/admin/alerts/warn", response_model=MessageOut)
+def admin_issue_warn(
+    body: AdminWarnIn,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    if body.source_type == "COMPLAINT":
+        source = db.get(Complaint, body.source_id)
+    elif body.source_type == "SURVEY":
+        source = db.get(Survey, body.source_id)
+    else:
+        raise HTTPException(400, "source_type must be COMPLAINT or SURVEY")
+    if not source:
+        raise HTTPException(404, "Submission not found")
+    user = db.get(User, source.user_id)
+    if user:
+        user.warning_count = (user.warning_count or 0) + 1
+    db.add(Alert(
+        user_id=source.user_id,
+        title=f"Warning regarding: {source.title}",
+        message=body.message,
+        source_type=body.source_type,
+        source_id=body.source_id,
+    ))
+    db.commit()
+    return {"message": "Warning sent"}
 
 @app.get("/admin/surveys/{survey_id}/gps-track")
 def admin_get_survey_gps_track(
@@ -787,6 +1016,13 @@ def admin_warn_user(
     if not user:
         raise HTTPException(404, "User not found")
     user.warning_count = (user.warning_count or 0) + 1
+    db.add(Alert(
+        user_id=user_id,
+        title="Official Warning",
+        message=body.reason,
+        source_type=None,
+        source_id=None,
+    ))
     db.commit()
     return {"message": f"Warning issued to {user.email}"}
 
@@ -803,9 +1039,19 @@ def admin_ban_user(
     user.is_banned = True
     user.ban_reason = body.reason
     if body.is_permanent or body.ban_until_ms is None:
-        user.ban_until = None   # permanent
+        user.ban_until = None
+        ban_detail = "Your account has been permanently banned."
     else:
         user.ban_until = body.ban_until_ms
+        until_str = datetime.fromtimestamp(body.ban_until_ms / 1000, tz=timezone.utc).strftime("%d %b %Y")
+        ban_detail = f"Your account has been banned until {until_str}."
+    db.add(Alert(
+        user_id=user_id,
+        title="Account Banned",
+        message=f"{ban_detail} Reason: {body.reason}",
+        source_type=None,
+        source_id=None,
+    ))
     db.commit()
     return {"message": f"{user.email} has been banned"}
 
@@ -1183,6 +1429,49 @@ def request_account_deletion(
     )
     db.add(req); db.commit()
     return {"message": "Account deletion request submitted. An admin will review it shortly."}
+
+# ── Citizen alerts ────────────────────────────────────────────────────────────
+
+class AlertOut(BaseModel):
+    id: str
+    title: str
+    message: str
+    source_type: Optional[str]
+    source_id: Optional[str]
+    is_read: bool
+    created_at: str
+
+@app.get("/citizen/alerts", response_model=List[AlertOut])
+def get_citizen_alerts(current: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    alerts = (
+        db.query(Alert)
+        .filter(Alert.user_id == current.id)
+        .order_by(Alert.created_at.desc())
+        .all()
+    )
+    return [
+        AlertOut(
+            id          = a.id,
+            title       = a.title,
+            message     = a.message,
+            source_type = a.source_type,
+            source_id   = a.source_id,
+            is_read     = a.is_read,
+            created_at  = a.created_at.isoformat() if a.created_at else "",
+        )
+        for a in alerts
+    ]
+
+@app.post("/citizen/alerts/{alert_id}/read", response_model=MessageOut)
+def mark_alert_read(alert_id: str, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    alert = db.get(Alert, alert_id)
+    if not alert or alert.user_id != current.id:
+        raise HTTPException(404, "Alert not found")
+    alert.is_read = True
+    db.commit()
+    return {"message": "Alert marked as read"}
+
+# ─────────────────────────────────────────────────────────────────────────────
 
 @app.get("/admin/account-deletion-requests", response_model=List[AdminDeletionRequestOut])
 def admin_list_deletion_requests(admin: User = Depends(require_admin), db: Session = Depends(get_db)):

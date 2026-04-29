@@ -895,7 +895,7 @@ def admin_get_all_detections(admin: User = Depends(require_admin), db: Session =
         )
         result.append({
             "damage_type":  inst.damage_type,
-            "severity":     _count_to_severity(nearby),
+            "severity":     inst.severity or _count_to_severity(nearby),
             "event_count":  nearby,
             "confidence":   float(inst.best_confidence),
             "latitude":     lat,

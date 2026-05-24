@@ -373,16 +373,16 @@ def delete_complaint(complaint_id: str, current: User = Depends(get_current_user
         raise HTTPException(403, "You can only delete your own complaints")
     if complaint.media_path:
         delete_file(COMPLAINT_BUCKET, complaint.media_path)
-    det = (db.query(DetectionResult)
-           .filter(DetectionResult.source_type == "COMPLAINT", DetectionResult.source_id == complaint_id)
-           .first())
-    if det:
+    for det in db.query(DetectionResult).filter(
+        DetectionResult.source_type == "COMPLAINT", DetectionResult.source_id == complaint_id
+    ).all():
         if det.annotated_image_path:
             try:
                 delete_file(DETECTION_BUCKET, det.annotated_image_path)
             except Exception:
                 pass
         db.delete(det)
+    db.query(Alert).filter(Alert.source_type == "COMPLAINT", Alert.source_id == complaint_id).delete()
     db.delete(complaint)
     db.commit()
     return {"message": "Complaint deleted successfully"}
@@ -1149,6 +1149,24 @@ def list_surveys(current: User = Depends(get_current_user), db: Session = Depend
         surveys = db.query(Survey).filter(Survey.user_id == current.id).all()
     return [{"id": s.id, "title": s.title, "description": s.description, "submitted_at": s.submitted_at} for s in surveys]
 
+@app.get("/surveys/{survey_id}/gps-track")
+def get_survey_gps_track(
+    survey_id: str,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    survey = db.get(Survey, survey_id)
+    if not survey:
+        raise HTTPException(404, "Survey not found")
+    if current.role not in ("admin", "super_admin") and survey.user_id != current.id:
+        raise HTTPException(403, "Not authorized")
+    points = download_survey_gps(survey.user_id, survey_id)
+    return {
+        "survey_id": survey_id,
+        "title": survey.title,
+        "points": [{"lat": p["lat"], "lng": p["lng"]} for p in points if "lat" in p and "lng" in p]
+    }
+
 @app.delete("/surveys/{survey_id}", response_model=MessageOut)
 def delete_survey(survey_id: str, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
     survey = db.get(Survey, survey_id)
@@ -1179,6 +1197,7 @@ def delete_survey(survey_id: str, current: User = Depends(get_current_user), db:
         db.delete(det)
     # Delete deduplicated damage instances
     db.query(SurveyDamageInstance).filter(SurveyDamageInstance.survey_id == survey_id).delete()
+    db.query(Alert).filter(Alert.source_type == "SURVEY", Alert.source_id == survey_id).delete()
     # Delete annotated videos uploaded by the AI pipeline (surveys/{survey_id}/annotated_*.mp4)
     try:
         for path in list_analyzed_video_files(survey_id):

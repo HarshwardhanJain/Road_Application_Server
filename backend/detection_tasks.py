@@ -9,6 +9,7 @@ schedules jobs; the executor serialises them.
 import json
 import logging
 import math
+import time
 import uuid as _uuid_mod
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -220,8 +221,16 @@ def _detect_complaint(complaint_id: str) -> None:
         c.status = "IN_REVIEW"
         db.commit()
 
-        # Download original image from Supabase
-        image_bytes = _client.storage.from_(COMPLAINT_BUCKET).download(c.media_path)
+        # Download original image from Supabase (retry on transient HTTP/2 disconnects)
+        for _attempt in range(3):
+            try:
+                image_bytes = _client.storage.from_(COMPLAINT_BUCKET).download(c.media_path)
+                break
+            except Exception as _dl_exc:
+                if _attempt == 2:
+                    raise
+                logger.warning("Download attempt %d failed for complaint %s: %s — retrying", _attempt + 1, complaint_id, _dl_exc)
+                time.sleep(2 ** _attempt)
 
         # Run model
         r = run_inference_on_image(image_bytes)
@@ -321,12 +330,18 @@ def _detect_survey(survey_id: str) -> None:
 
         downloaded: list[tuple[str, bytes]] = []  # (storage_path, video_bytes)
         for path in video_paths:
-            try:
-                video_bytes = _client.storage.from_(SURVEY_BUCKET).download(path)
-                downloaded.append((path, video_bytes))
-                logger.info("  Downloaded chunk: %s (%d bytes)", path, len(video_bytes))
-            except Exception:
-                logger.exception("  Could not download chunk %s — skipping", path)
+            for _attempt in range(3):
+                try:
+                    video_bytes = _client.storage.from_(SURVEY_BUCKET).download(path)
+                    downloaded.append((path, video_bytes))
+                    logger.info("  Downloaded chunk: %s (%d bytes)", path, len(video_bytes))
+                    break
+                except Exception as _dl_exc:
+                    if _attempt == 2:
+                        logger.exception("  Could not download chunk %s after 3 attempts — skipping", path)
+                    else:
+                        logger.warning("  Download attempt %d failed for chunk %s: %s — retrying", _attempt + 1, path, _dl_exc)
+                        time.sleep(2 ** _attempt)
 
         if not downloaded:
             logger.warning("Survey %s — all chunk downloads failed", survey_id)

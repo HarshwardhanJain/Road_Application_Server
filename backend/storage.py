@@ -5,13 +5,23 @@ from settings import settings
 
 _client = create_client(settings.SUPABASE_URL, settings.SUPABASE_SERVICE_KEY)
 
-# Large video uploads can take well over 30 s — extend the timeout to 5 minutes.
-# Only patch the timeout attribute; replacing the whole client would wipe out
-# the Supabase base URL and auth headers, breaking all storage calls.
+# Replace the storage httpx client with an HTTP/1.1 client to avoid stale
+# HTTP/2 connection errors ("Server disconnected") on Supabase Storage.
+# HTTP/2 multiplexes streams over one TCP connection; when that connection
+# goes idle Supabase closes it server-side, but the client-side pool doesn't
+# notice until the next request fails.  HTTP/1.1 uses one connection per
+# request so there are no stale streams to trip over.
 try:
-    _client.storage._client.timeout = httpx.Timeout(300.0)
+    _old = _client.storage._client
+    _client.storage._client = httpx.Client(
+        http2=False,
+        timeout=httpx.Timeout(300.0),
+        base_url=_old.base_url,
+        headers=dict(_old.headers),
+    )
+    del _old
 except Exception:
-    pass  # best-effort; default timeout stays if patching fails
+    pass  # best-effort; original client stays if patching fails
 
 COMPLAINT_BUCKET  = "complaint-photos"
 SURVEY_BUCKET     = "survey-videos"
